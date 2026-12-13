@@ -1,0 +1,151 @@
+{
+  "R0": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "a797e240bbff5fe32cfedb4ab11e415814ca87f7f0c3f38d02512aeca99b634a",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248055,
+    "add_bos_token": null,
+    "template": "beb3bccbeafb314dec58eb0b5458050ef44ed15eb91f3f3c67f5c474ea3a2177",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "data/Qwen3.5-35B-A3B-BF16-00001-of-00002.gguf",
+        "size": 49826698560,
+        "sha256": "a1c3f36db01985d678bd46e976b62398d3814fcc2b26aee7cc78c857466b8bee"
+      },
+      {
+        "path": "data/Qwen3.5-35B-A3B-BF16-00002-of-00002.gguf",
+        "size": 19549939264,
+        "sha256": "13d69c9ee0fce7810ed9d383ed7fa5958d524c1136dfb4928453e8054f5d444e"
+      }
+    ],
+    "types": {
+      "BF16": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 69365647872
+  },
+  "R2": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "a797e240bbff5fe32cfedb4ab11e415814ca87f7f0c3f38d02512aeca99b634a",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248055,
+    "add_bos_token": null,
+    "template": "beb3bccbeafb314dec58eb0b5458050ef44ed15eb91f3f3c67f5c474ea3a2177",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "runs/dev16/R2-Q8_0.gguf",
+        "size": 36903139712,
+        "sha256": "fe86b31a2c21bb220e2a5332f95780b41442c9f8140e4291261d64e03d6ed706"
+      }
+    ],
+    "types": {
+      "Q8_0": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 36892150272
+  },
+  "R1": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "5c7adc17bd5060695159fcf89f5a75da438864aa8858ebd620d2244cc3cf3d63",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248044,
+    "add_bos_token": false,
+    "template": "b67aa5fb71bcdb7ffa029de8c22e91a097f1ee0605455cc976d513a1e7849a81",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "data/R1.gguf",
+        "size": 36903139584,
+        "sha256": "8a83fbfde74b0366feb76b075c10df46bbece6aa21ed14a6f291a7904f2b7d67"
+      }
+    ],
+    "types": {
+      "Q8_0": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 36892150272
+  },
+  "R3": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "a797e240bbff5fe32cfedb4ab11e415814ca87f7f0c3f38d02512aeca99b634a",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248055,
+    "add_bos_token": null,
+    "template": "beb3bccbeafb314dec58eb0b5458050ef44ed15eb91f3f3c67f5c474ea3a2177",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "data/R3.gguf",
+        "size": 36903139968,
+        "sha256": "3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46"
+      }
+    ],
+    "types": {
+      "Q8_0": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 36892150272
+  },
+  "fp16": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "a797e240bbff5fe32cfedb4ab11e415814ca87f7f0c3f38d02512aeca99b634a",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248055,
+    "add_bos_token": null,
+    "template": "beb3bccbeafb314dec58eb0b5458050ef44ed15eb91f3f3c67f5c474ea3a2177",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "runs/dev16/fp16-Q8_0.gguf",
+        "size": 36903139712,
+        "sha256": "c67eca5fbfa8728637cd98d8dc4a07defabebfa89a28f88fd03793d1b23bb357"
+      }
+    ],
+    "types": {
+      "Q8_0": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 36892150272
+  },
+  "mse": {
+    "architecture": "qwen35moe",
+    "width": 2048,
+    "nextn_layers": 0,
+    "tokenizer": "a797e240bbff5fe32cfedb4ab11e415814ca87f7f0c3f38d02512aeca99b634a",
+    "unpadded_tokenizer": "ef9d38f66f63ef80c74d609151bfbe5d3a2dc4bbefd3cabf842dcb782931f3f4",
+    "padding_token_id": 248055,
+    "add_bos_token": null,
+    "template": "beb3bccbeafb314dec58eb0b5458050ef44ed15eb91f3f3c67f5c474ea3a2177",
+    "layers": 40,
+    "vocab": 248320,
+    "files": [
+      {
+        "path": "runs/dev16/mse-Q8_0.gguf",
+        "size": 36903139712,
+        "sha256": "5ed5bc13b6acf813d53d5c7ac4aad9962f223d9025c98256e397be0873cfb1b1"
+      }
+    ],
+    "types": {
+      "Q8_0": 432,
+      "F32": 301
+    },
+    "tensor_bytes": 36892150272
+  }
+}

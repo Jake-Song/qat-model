@@ -30,6 +30,10 @@ def parse_args():
                         help="grid resolution for the mse method")
     parser.add_argument("--smoke", action="store_true", help="CPU fixture only, not an A100 result")
     parser.add_argument("--keep-kld", action="store_true")
+    parser.add_argument("--reuse-conversions", type=Path,
+                        help="use completed R2 and candidate conversions from a trusted run directory")
+    parser.add_argument("--reuse-teacher", type=Path,
+                        help="reuse completed R0 measurements and retained logits on the same filesystem")
     parser.add_argument("--gpu", type=int, default=0, help="physical nvidia-smi GPU index")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--ctx", type=int, default=2048, help="PPL context")
@@ -197,16 +201,61 @@ def measure(args, run):
     cache = out / "teacher.kld"
     size = metrics.kld_size(args.ctx, args.chunks, meta["vocab"])
     run["kld_bytes"] = size
-    if shutil.disk_usage(out).free < size + meta["tensor_bytes"]:
+    if shutil.disk_usage(out).free < size + (0 if args.reuse_conversions else meta["tensor_bytes"]):
         raise OSError(f"Insufficient scratch space, teacher alone requires {size} bytes")
     quantize = [args.bin / "llama-quantize", paths["R0"], paths["R2"], "Q8_0", str(args.threads)]
-    print("Generating R2 from R0", flush=True)
-    write(out / "quantize.json", quantize)
-    run_cmd(quantize, out / "quantize.log")
-    if args.methods:
-        make_candidates(args, run, paths)
+    if args.reuse_conversions:
+        previous = args.reuse_conversions
+        prior = json.loads((previous / "manifest.json").read_text())
+        source = json.loads((previous / "R0/gguf.json").read_text())
+        if args.methods:
+            run["binaries"]["qat-quantize"] = weights.digest(args.bin / "qat-quantize")
+        if (source["files"] != meta["files"] or prior["revision"] != revision or
+                prior["diff"] != run["diff"] or prior["binaries"] != run["binaries"]):
+            raise ValueError("Source or binary mismatch in reused conversions")
+        paths["R2"] = previous / "R2-Q8_0.gguf"
+        for method in args.methods:
+            stats = prior["conversions"][method]
+            paths[method] = previous / f"{method}-Q8_0.gguf"
+            if (stats["method"] != method or (method == "mse" and stats["grid_steps"] != args.steps)
+                    or paths[method].stat().st_size != paths["R2"].stat().st_size):
+                raise ValueError(f"Cannot reuse {method}")
+            run.setdefault("conversions", {})[method] = stats
+        print(f"Reusing conversions from {previous}", flush=True)
+        write(out / "manifest.json", run)
+    else:
+        print("Generating R2 from R0", flush=True)
+        write(out / "quantize.json", quantize)
+        run_cmd(quantize, out / "quantize.log")
+        if args.methods:
+            make_candidates(args, run, paths)
     reference_ids = {}
     controls = {}
+    if args.reuse_teacher:
+        previous = args.reuse_teacher
+        prior = json.loads((previous / "manifest.json").read_text())
+        config = json.loads(json.dumps(vars(args), default=str))
+        if (any(prior[k] != run[k] for k in ("revision", "diff", "device", "binaries",
+                                             "corpus_sha256", "tasks_sha256")) or
+                any(prior["config"].get(k) != v for k, v in config.items()
+                    if k not in ("out", "reuse_teacher", "keep_kld")) or
+                json.loads((previous / "R0/gguf.json").read_text())["files"] != meta["files"]):
+            raise ValueError("Incompatible teacher run")
+        ids = metrics.read_ids(previous / "teacher.kld", args.ctx, args.chunks, meta["vocab"])
+        prompt = ids[:args.prompt].tolist()
+        reference_ids = json.loads((previous / "task-token-ids.json").read_text())
+        controls["R0"] = [json.loads(row) for row in (previous / "R0/answers.jsonl").read_text().splitlines()]
+        if ([row["id"] for row in controls["R0"]] != [row["id"] for row in tasks] or
+                set(reference_ids) != {row["id"] for row in tasks}):
+            raise ValueError("Incomplete teacher task results or non-string task IDs")
+        run["models"]["R0"] = prior["models"]["R0"]
+        run["scored_tokens"] = prior["scored_tokens"]
+        os.link(previous / "teacher.kld", cache)
+        shutil.copytree(previous / "R0", out / "R0")
+        write(out / "prompt.json", prompt)
+        write(out / "task-token-ids.json", reference_ids)
+        write(out / "manifest.json", run)
+        del paths["R0"]
     for tag, path in paths.items():
         print(f"{tag}: auditing {path}", flush=True)
         folder = out / tag
@@ -219,7 +268,7 @@ def measure(args, run):
         if tag != "R0":
             if "Q8_0" not in info["types"]:
                 raise ValueError(f"{tag} has no Q8_0 weights")
-            stats = weights.weight_errors(ref, tensors)
+            stats = weights.weight_errors(ref, tensors, args.threads)
             if not stats["q8"]:
                 raise ValueError(f"{tag} has no aligned Q8_0 weights")
             write(folder / "weights.json", stats)
@@ -283,6 +332,8 @@ def measure(args, run):
         result["paired_tasks"] = {k: metrics.task_deltas(base, current) for k, base in controls.items()}
         if tag in ("R0", "R2", "R1"):
             controls[tag] = current
+        if tag == "R0":
+            write(out / "task-token-ids.json", reference_ids)
         run["models"][tag] = result
         write(out / "manifest.json", run)
         report(out, run)

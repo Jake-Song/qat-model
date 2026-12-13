@@ -22,3 +22,10 @@ git -C "$src" diff HEAD | sha256sum > "$bin/llama-diff.sha256"
 "${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -fopenmp -Wall -Wextra \
     -I"$src/ggml/include" "$(dirname "$0")"/../native/quantize/*.cpp \
     -L"$bin" -Wl,-rpath,'$ORIGIN' -lggml-base -o "$bin/qat-quantize"
+if [[ "$backend" == a100 ]]; then
+    cuda_root=${CUDA_HOME:-/usr/local/cuda}
+    "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -I"$src/include" -I"$src/ggml/include" \
+        -I"$cuda_root/include" "$(dirname "$0")/../native/profile.cpp" \
+        -L"$bin" -Wl,-rpath,'$ORIGIN' -L"$cuda_root/lib64" \
+        -lllama -lggml -lggml-base -lcudart -ldl -o "$bin/qat-profile"
+fi

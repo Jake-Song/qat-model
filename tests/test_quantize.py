@@ -8,6 +8,7 @@ import unittest
 
 import gguf
 import numpy as np
+from qbench.ssm_control import patch
 
 
 BIN = Path(os.environ.get("BUILD", "build/cpu")) / "bin/qat-quantize"
@@ -25,6 +26,22 @@ def write_gguf(path, tensors, split=None):
     out.write_kv_data_to_file()
     out.write_tensors_to_file()
     out.close()
+
+
+class TestSSMControl(unittest.TestCase):
+    def test_only_ssm_a_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, donor, output = [Path(d) / name for name in ("src", "donor", "output")]
+            a = np.array([1., 2.], np.float32)
+            b = np.array([1., 3.], np.float32)
+            write_gguf(src, {"blk.0.ssm_a": a, "other": a})
+            write_gguf(donor, {"blk.0.ssm_a": b, "other": b})
+            self.assertEqual(patch(src, donor, output), {"blk.0.ssm_a": dict(changed=1, max_abs=1.)})
+            tensors = gguf.GGUFReader(output).tensors
+            np.testing.assert_array_equal(tensors[0].data, b)
+            np.testing.assert_array_equal(tensors[1].data, a)
+            with self.assertRaises(FileExistsError):
+                patch(src, donor, src)
 
 
 @unittest.skipUnless(BIN.is_file(), "run scripts/build.sh cpu and set BUILD to enable native tests")
@@ -69,6 +86,20 @@ class TestQuantize(unittest.TestCase):
         for index in (0, 2):
             np.testing.assert_array_equal(blob.data[index], self.q8[index])
         np.testing.assert_array_equal(blob.data[:, :2], self.q8[:, :2])
+
+    def test_tiny_reciprocal_overflow(self):
+        # A real Qwen3.5 BF16 attention block with subnormal FP32 scale.
+        tiny = np.full((1, 32), np.finfo(np.float32).tiny * 10, np.float32)
+        tiny[:, ::2] *= -1
+        write_gguf(self.ref, {"w": tiny})
+        raw = np.zeros((1, 34), np.uint8)
+        write_gguf(self.base, {"w": raw})
+        for method in ("reference", "fp16", "mse"):
+            out, _ = self.convert(method, method + ".gguf")
+            self.assertEqual(out.read_bytes(), self.base.read_bytes())
+        raw[0, 2] = 1
+        write_gguf(self.base, {"w": raw})
+        self.convert("fp16", "bad.gguf", fail=True)
 
     def test_block_errors_and_non_q8_bytes(self):
         def sse(blob):

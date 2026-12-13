@@ -96,3 +96,9 @@ python -m qbench --bin "$BUILD/bin" --gpu 0 \
 - KL은 llama-perplexity가 저장한 16비트 압축 기준 분포와 비교한다. R0 자기 비교도 0과 조금 다를 수 있다. Top-1은 다음 토큰 일치율이다.
 - PP와 decode는 서버가 보고한 tok/s다. E2E는 생성 토큰 수를 요청 전송부터 마지막 SSE 종료 이벤트까지의 시간으로 나눈 값이다. 서버의 토큰 간격과 클라이언트의 내용 도착 간격을 구분한다. GPU 메모리는 서버 실행 중 200ms마다 표집한 장치 전체 사용량이다. 전용 GPU에서 측정하며 표집 사이의 순간 피크는 놓칠 수 있다.
 - 속도 CV가 3%를 넘으면 재측정 표시를 남긴다. CPU smoke와 단일 요청 기준선은 최종 채택 판정을 내리지 않는다. 동시 부하, 교차 반복과 통계 판정, 전체 데이터셋 평가는 [후속 실험](docs/experiment.md) 범위다.
+
+## A100 개발 평가
+
+[실측 결과와 재현 절차](docs/a100-dev16.md) · [CUDA 커널 및 MoE 라우팅](docs/a100-profile.md) · [반복별 처리량](benchmarks/a100-dev16/timings.csv) · [문항별 정오](benchmarks/a100-dev16/scores.csv)
+
+`--reuse-conversions DIR`은 같은 원본과 바이너리로 생성한 신뢰할 수 있는 이전 실행의 R2 및 후보를 읽는다. `--reuse-teacher DIR`은 같은 장비와 설정에서 R0까지 마친 실행의 결과, 토큰 ID, 보존한 KLD 파일을 사용한다. 새 출력 디렉터리와 같은 파일시스템에 있어야 한다. 패딩을 쓰지 않는 Qwen3.5 MoE의 패딩 ID와 명시적 BOS false 차이는 기록하고 실제 태스크 입력 ID를 확인한다. 전체 개발 평가 결과를 `python -m qbench.gates RUN/manifest.json`으로 비교할 수 있다.

@@ -8,7 +8,7 @@ import unittest
 import gguf
 import numpy as np
 
-from qbench import metrics, server, weights
+from qbench import gates, metrics, server, weights
 from qbench.__main__ import check_offload, load_tasks
 
 
@@ -33,11 +33,27 @@ class TestBaseline(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.task_deltas(a, b[::-1])
 
+    def test_paired_interval(self):
+        rng = np.random.default_rng(42)
+        self.assertIsNone(gates.task_interval(dict(n=20, lost=0, gained=0), rng))
+        low, high = gates.task_interval(dict(n=20, lost=1, gained=1), rng)
+        self.assertLess(low, 0)
+        self.assertGreater(high, 0)
+
+    def test_trailing_singleton(self):
+        self.assertEqual(weights.ggml_shape([2048]), weights.ggml_shape([2048, 1]))
+        self.assertNotEqual(weights.ggml_shape([2048]), weights.ggml_shape([1, 2048]))
+        ref = tensor(np.ones((1, 2048), np.float32), "F32")
+        ref.shape = np.array([2048, 1])
+        dst = tensor(np.ones(2048, np.float32), "F32")
+        self.assertEqual(weights.weight_errors({"a": ref}, {"a": dst})["aligned"]["mse"], 0)
+
     def test_element_weighted(self):
         ref = dict(x=tensor(np.ones((1, 32), np.float32), "F32"),
                    y=tensor(np.zeros(8, np.float32), "F32"))
         dest = dict(x=block(.5, 255), y=ref["y"])
         stats = weights.weight_errors(ref, dest)
+        self.assertEqual(stats, weights.weight_errors(ref, dest, threads=2))
         self.assertAlmostEqual(stats["q8"]["mse"], 2.25)
         self.assertAlmostEqual(stats["aligned"]["mse"], 72/40)
         self.assertAlmostEqual(stats["aligned"]["nrmse"], 1.5)
@@ -54,6 +70,10 @@ class TestBaseline(unittest.TestCase):
         for mismatch in [dict(tokenizer="b"), dict(tensors={"a": dict(shape=[1])})]:
             with self.assertRaises(ValueError):
                 weights.check_compatible(meta, meta | mismatch)
+        unpadded = meta | dict(unpadded_tokenizer="common")
+        weights.check_compatible(unpadded, unpadded | dict(tokenizer="b", padding_token_id=55))
+        with self.assertRaises(ValueError):
+            weights.check_compatible(unpadded, unpadded | dict(tokenizer="b", unpadded_tokenizer="x"))
 
     def test_router(self):
         ref = np.array([[0, 1, 2, 3]])

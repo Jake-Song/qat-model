@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -19,7 +20,14 @@ bool reference(const float * x, Block & block, float & scale) {
     if (block.scale >= 0x7c00) return false;
     // Match llama.cpp's FP32 reciprocal and roundf, including half-way cases.
     const float inv = scale == 0 ? 0 : 1.0f / scale;
-    if (!std::isfinite(inv)) return false;
+    if (!std::isfinite(inv)) {
+        // Tiny finite BF16 weights can overflow the FP32 reciprocal. Avoid
+        // converting infinities to int8. Accept only an all-zero R2 block,
+        // checked byte for byte by quantize() just like every ordinary block.
+        if (block.scale != 0) return false;
+        block = {};
+        return true;
+    }
     for (int j = 0; j < width; ++j) {
         block.codes[j] = static_cast<int8_t>(std::round(x[j] * inv));
     }
@@ -55,8 +63,21 @@ void quantize(const float * x, Block * data, int count, const Options & opts, St
     // Stable accumulation order regardless of thread count.
     for (const auto & r : results) {
         if (!r.valid) {
-            throw std::runtime_error("invalid source or R2 mismatch at global Q8 block " +
-                                     std::to_string(stats.blocks));
+            const int i = int(&r - results.data());
+            const float * w = x + width*i;
+            Block expected{};
+            float scale = 0;
+            const bool valid = reference(w, expected, scale);
+            std::ostringstream details;
+            details << "invalid source or R2 mismatch at global Q8 block " << stats.blocks
+                    << " valid=" << valid << " scale=" << scale
+                    << " expected_bits=" << expected.scale << " R2_bits=" << data[i].scale;
+            for (int j = 0; j < width; ++j) {
+                if (!valid || expected.codes[j] != data[i].codes[j])
+                    details << " [" << j << "]=" << w[j] << " expected="
+                            << int(expected.codes[j]) << " R2=" << int(data[i].codes[j]);
+            }
+            throw std::runtime_error(details.str());
         }
         ++stats.blocks;
         stats.improved += r.after < r.before;
