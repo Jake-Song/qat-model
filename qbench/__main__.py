@@ -24,6 +24,10 @@ def parse_args():
     parser.add_argument("--out", type=Path, required=True)
     for name in ("bf16", "corpus", "tasks", "official", "unsloth", "candidate"):
         parser.add_argument("--" + name, type=Path, required=name in ("bf16", "corpus", "tasks"))
+    parser.add_argument("--methods", nargs="+", choices=("reference", "fp16", "mse"),
+                        default=[], help="generate and evaluate Q8_0 candidates using R0 and R2")
+    parser.add_argument("--steps", type=int, choices=(16, 64, 256), default=16,
+                        help="grid resolution for the mse method")
     parser.add_argument("--smoke", action="store_true", help="CPU fixture only, not an A100 result")
     parser.add_argument("--keep-kld", action="store_true")
     parser.add_argument("--gpu", type=int, default=0, help="physical nvidia-smi GPU index")
@@ -37,6 +41,8 @@ def parse_args():
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args()
+    if len(set(args.methods)) != len(args.methods):
+        parser.error("each method can be selected only once")
     if not args.smoke and (not args.official or not args.unsloth):
         parser.error("A100 baseline requires --official R1 and --unsloth R3")
     if min(args.threads, args.probe, args.warmups, args.chunks, args.prompt, args.ctx) < 1:
@@ -132,7 +138,34 @@ def report(out, run):
             match = model.get("vs_R2")
             values = f"{match['scale_match']:.6%}|{match['code_match']:.6%}" if match else "—|—"
             rows.append(f"|{key}|{q8['mse']:.6g}|{q8['nrmse']}|{values}|")
+    if run.get("conversions"):
+        rows += ["", "|Method|Grid steps|Time (s)|Improved blocks|Changed scales|Changed codes|MSE reduction|",
+                 "|---|---:|---:|---:|---:|---:|---:|"]
+        for key, v in run["conversions"].items():
+            gain = 1 - v["candidate_mse"]/v["baseline_mse"] if v["baseline_mse"] else 0
+            rows.append(f"|{key}|{v['grid_steps']}|{v['seconds']:.3f}|{v['improved_blocks']}/{v['blocks']}|"
+                        f"{v['changed_scales']}|{v['changed_codes']}|{gain:.4%}|")
     (out / "summary.md").write_text("\n".join(rows) + "\n")
+
+
+def make_candidates(args, run, paths):
+    out = args.out
+    binary = args.bin / "qat-quantize"
+    run["binaries"][binary.name] = weights.digest(binary)
+    if shutil.disk_usage(out).free < paths["R2"].stat().st_size * len(args.methods) + run["kld_bytes"]:
+        raise OSError("Insufficient space for generated candidates and reference logits")
+    for method in args.methods:
+        print(f"Generating Q8_0 candidate: {method}", flush=True)
+        dest = out / f"{method}-Q8_0.gguf"
+        cmd = [binary, paths["R0"], paths["R2"], dest, method, str(args.steps), str(args.threads)]
+        write(out / f"{method}-command.json", cmd)
+        with (out / f"{method}-convert.log").open("wb") as log:
+            stats = json.loads(subprocess.check_output(cmd, stderr=log))
+        if dest.stat().st_size != paths["R2"].stat().st_size:
+            raise ValueError("Candidate file size changed")
+        paths[method] = dest
+        run.setdefault("conversions", {})[method] = stats
+        write(out / "manifest.json", run)
 
 
 def measure(args, run):
@@ -163,12 +196,15 @@ def measure(args, run):
         raise ValueError("Expected Qwen3.5-35B-A3B")
     cache = out / "teacher.kld"
     size = metrics.kld_size(args.ctx, args.chunks, meta["vocab"])
+    run["kld_bytes"] = size
     if shutil.disk_usage(out).free < size + meta["tensor_bytes"]:
         raise OSError(f"Insufficient scratch space, teacher alone requires {size} bytes")
     quantize = [args.bin / "llama-quantize", paths["R0"], paths["R2"], "Q8_0", str(args.threads)]
     print("Generating R2 from R0", flush=True)
     write(out / "quantize.json", quantize)
     run_cmd(quantize, out / "quantize.log")
+    if args.methods:
+        make_candidates(args, run, paths)
     reference_ids = {}
     controls = {}
     for tag, path in paths.items():
@@ -190,13 +226,20 @@ def measure(args, run):
             result["weights"] = {k: v for k, v in stats.items() if k != "by_tensor"}
             if tag == "R2":
                 local = tensors
+                r2_hash = info["files"][0]["sha256"]
                 if stats["missing"] or stats["extra"]:
                     raise ValueError("R2 tensor inventory differs from R0")
             else:
                 result["vs_R2"] = weights.bit_match(local, tensors)
-                if tag == "C" and (result["vs_R2"]["different_type_or_missing"]
-                                   or stats["missing"] or stats["extra"]):
+                if (tag == "C" or tag in args.methods) and (
+                        result["vs_R2"]["different_type_or_missing"] or stats["missing"] or stats["extra"]):
                     raise ValueError("Candidate changed the Q8_0 storage budget")
+                if tag == "reference" and info["files"][0]["sha256"] != r2_hash:
+                    raise ValueError("Reproduced GGUF differs from R2")
+                if tag in args.methods:
+                    v = run["conversions"][tag]
+                    if not math.isclose(v["candidate_mse"], stats["q8"]["mse"], rel_tol=1e-8):
+                        raise ValueError("Native MSE disagrees with independent GGUF decoding")
         ngl = "0" if args.smoke else "999"
         common = ["-m", path, "-ngl", ngl, "-t", str(args.threads), "-fa", "on", "-fit", "off", "-lv", "4",
                   "-ctk", "f16", "-ctv", "f16"]

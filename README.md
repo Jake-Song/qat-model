@@ -1,12 +1,12 @@
 # Qwen3.5-35B-A3B Q8_0 평가
 
-[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [모델 수정 방법](docs/experiment.md#모델-수정-방법) · [실행 도구](qbench/__main__.py) · [레이어 수집기](native/probe.cpp)
+[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [C++ 변환기](native/quantize/) · [CPU 검증 결과](docs/scale-smoke.md) · [실행 도구](qbench/__main__.py)
 
-현재 구현 범위는 1순위인 기준선 측정이다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·선택적 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
+1~3순위인 기준선 측정, FP16 스케일을 이용한 재반올림, 블록별 MSE 스케일 탐색을 구현했다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·직접 변환한 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
 
 ## 준비
 
-Linux, Git, C++17, Python 3.11 이상, CMake가 필요하다. A100 빌드는 CUDA toolkit과 NVIDIA 드라이버가 필요하다. 아래 명령은 이 저장소 루트에서 실행한다. llama.cpp의 고정 커밋은 `a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5`다. 기존 체크아웃을 덮어쓰지 말고 해당 소스 경로를 지정한다.
+Linux, Git, OpenMP를 지원하는 C++17 컴파일러, Python 3.11 이상, CMake가 필요하다. A100 빌드는 CUDA toolkit과 NVIDIA 드라이버가 필요하다. 아래 명령은 이 저장소 루트에서 실행한다. llama.cpp의 고정 커밋은 `a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5`다. 기존 체크아웃을 덮어쓰지 말고 해당 소스 경로를 지정한다.
 
 ```bash
 export LLAMA_SRC="$HOME/llama.cpp"
@@ -14,9 +14,9 @@ git -C "$LLAMA_SRC" rev-parse HEAD
 uv venv --python 3.13 .venv
 source .venv/bin/activate
 uv pip install cmake ninja "$LLAMA_SRC/gguf-py"
-python -m unittest discover -s tests -v
 export BUILD="$PWD/build/cpu"
 scripts/build.sh cpu
+python -m unittest discover -s tests -v
 ```
 
 검증 환경은 Python 3.13.7, NumPy 2.5.5, 로컬 gguf-py 0.19.0, CMake 4.5.1, Ninja 1.13.2다. 빌드 병렬도 기본값은 4이며 `JOBS`로 조절한다.
@@ -31,6 +31,25 @@ scripts/smoke.sh runs/stories15M.gguf runs/check-moe moe
 ```
 
 공개 소형 모델 SHA256을 검사한다. 첫 실행은 Stories15M의 BF16과 Q8_0을 평가한다. 두 번째는 같은 tokenizer와 임의 가중치로 GDN 한 층, full attention 한 층, 층마다 16개 중 8개 expert를 선택하는 작은 qwen35moe를 생성한다. 두 번 독립적으로 만든 Q8_0의 블록 코드·스케일·레이어·출력 지표 일치를 검사한다. 합성 모델의 태스크 정답률, 소형 모델의 처리량은 성능 판단에서 제외한다. 두 실행 모두 127.0.0.1의 임시 포트에 llama-server를 띄우고 종료한다.
+
+## Q8_0 후보 만들기
+
+평가와 함께 실행하려면 아래 A100 명령에 `--methods reference fp16 mse --steps 16`을 추가한다. 기본값은 기준선 측정만 수행한다. CPU 통합 검사 스크립트는 세 방식을 모두 실행한다.
+
+| 방식 | 계산 | 검사 |
+|---|---|---|
+| `reference` | FP32 AbsMax와 역수를 사용해 기본 Q8_0 재현 | R2와 전체 파일 SHA256 일치 |
+| `fp16` | 이미 저장된 FP16 스케일로 INT8 코드를 다시 계산 | 스케일 불변, 블록 복원 오차가 줄어들 때만 교체 |
+| `mse` | FP16 재반올림, 인접 스케일, 클리핑, 격자 탐색, 최소제곱 보정 | FP16으로 저장할 수 있는 후보 중 가장 작은 블록 오차 선택 |
+
+모델 변환만 할 때는 다음처럼 실행한다. 첫 번째 인자는 원본 고정밀 GGUF, 두 번째는 그 원본에서 llama.cpp로 생성한 단일 파일 R2다. R2의 텐서 배치와 나머지 데이터를 그대로 사용한다. 각 Q8_0 블록은 원본에서 다시 계산해 R2와 대조한다. 입력 불일치나 출력 경로 중복은 오류로 처리한다.
+
+```bash
+"$BUILD/bin/llama-quantize" /data/R0-BF16.gguf runs/R2.gguf Q8_0 4
+"$BUILD/bin/qat-quantize" /data/R0-BF16.gguf runs/R2.gguf runs/C.gguf mse 16 4
+```
+
+마지막 두 인자는 탐색 해상도(16, 64, 256 중 하나, `mse`에서만 사용)와 CPU 스레드 수다. 변환기는 소요 시간과 변경된 코드·스케일 개수, Q8_0 블록의 변환 전후 MSE를 JSON으로 출력한다. 변환 중에는 최대 32,768개 블록씩 처리한다. 결과 경로에는 하드 링크가 가능한 파일시스템이 필요하다. Qwen 35B의 경우 원본과 R2 외에 후보마다 약 37GB를 추가로 확보한다.
 
 ## A100 기준선
 

@@ -23,6 +23,7 @@ for i in {1..25}; do
     echo 'Once upon a time, Lily saw two small birds in the garden. One bird was blue. The other bird was red.'
 done > "$out/text.txt"
 python -m qbench --smoke --bin "$bin" --out "$out/run" --bf16 "$out/ref.gguf" \
-    "${extra[@]}" --corpus "$out/text.txt" --tasks examples/smoke.jsonl --ctx 128 --chunks 2 \
+    "${extra[@]}" --methods reference fp16 mse --steps 16 \
+    --corpus "$out/text.txt" --tasks examples/smoke.jsonl --ctx 128 --chunks 2 \
     --probe 64 --prompt 64 --generate 16 --server-ctx 128 --warmups 1 --repeats 3
 python tests/check_smoke.py "$out/run" "${3:-dense}"

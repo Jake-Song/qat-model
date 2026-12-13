@@ -19,3 +19,6 @@ bin="$build/bin"
     -lllama -lggml -lggml-base -o "$bin/qat-probe"
 git -C "$src" rev-parse HEAD > "$bin/llama-revision"
 git -C "$src" diff HEAD | sha256sum > "$bin/llama-diff.sha256"
+"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -fopenmp -Wall -Wextra \
+    -I"$src/ggml/include" "$(dirname "$0")"/../native/quantize/*.cpp \
+    -L"$bin" -Wl,-rpath,'$ORIGIN' -lggml-base -o "$bin/qat-quantize"

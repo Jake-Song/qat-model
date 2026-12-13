@@ -11,9 +11,21 @@ ref = run["models"]["R0"]
 local = run["models"]["R2"]
 assert local["weights"]["q8"]["mse"] > 0
 assert local["quality"]["mean_kld"] > ref["quality"]["mean_kld"]
+if run["config"].get("methods"):
+    for method in run["config"]["methods"]:
+        candidate = run["models"][method]
+        assert candidate["weights"]["q8"]["mse"] <= local["weights"]["q8"]["mse"]
+        assert candidate["tensor_bytes"] == local["tensor_bytes"]
+        if method in ("reference", "fp16"):
+            assert candidate["vs_R2"]["scale_match"] == 1
+        if method == "reference":
+            assert candidate["vs_R2"]["code_match"] == 1
+            assert candidate["quality"] == local["quality"]
+        else:
+            assert run["conversions"][method]["improved_blocks"] > 0
 for name, model in run["models"].items():
     assert model["tasks"]["fixture"]["count"] == 3
-    assert len((root / name / "samples.jsonl").read_text().splitlines()) == 3
+    assert len((root / name / "samples.jsonl").read_text().splitlines()) == run["config"]["repeats"]
     assert model["speed"]["decode_tps"]["mean"] > 0
 if sys.argv[2] == "moe":
     control = run["models"]["C"]
