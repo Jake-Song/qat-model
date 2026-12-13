@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin=${BUILD:-build}/bin
+fixture=${1:?pass stories15M.gguf and a new output directory}
+out=${2:?pass a new output directory}
+echo "61b50d457809a5194818fd22e6724b456cd7bb9a6264c52c8110684c53f3704a  $fixture" | sha256sum -c -
+mkdir "$out"
+extra=()
+case "${3:-dense}" in
+    dense) ;;
+    moe)
+        python tests/tiny_moe.py "$fixture" "$out/synthetic.gguf"
+        fixture="$out/synthetic.gguf"
+        extra=(--candidate "$out/control.gguf")
+        ;;
+    *) echo 'Choose dense or moe' >&2; exit 2 ;;
+esac
+"$bin/llama-quantize" "$fixture" "$out/ref.gguf" BF16 >"$out/bf16.log" 2>&1
+if [[ ${#extra[@]} -gt 0 ]]; then
+    "$bin/llama-quantize" "$out/ref.gguf" "$out/control.gguf" Q8_0 >"$out/q8.log" 2>&1
+fi
+for i in {1..25}; do
+    echo 'Once upon a time, Lily saw two small birds in the garden. One bird was blue. The other bird was red.'
+done > "$out/text.txt"
+python -m qbench --smoke --bin "$bin" --out "$out/run" --bf16 "$out/ref.gguf" \
+    "${extra[@]}" --corpus "$out/text.txt" --tasks examples/smoke.jsonl --ctx 128 --chunks 2 \
+    --probe 64 --prompt 64 --generate 16 --server-ctx 128 --warmups 1 --repeats 3
+python tests/check_smoke.py "$out/run" "${3:-dense}"

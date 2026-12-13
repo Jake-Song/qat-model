@@ -1,0 +1,79 @@
+# Qwen3.5-35B-A3B Q8_0 평가
+
+[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [모델 수정 방법](docs/experiment.md#모델-수정-방법) · [실행 도구](qbench/__main__.py) · [레이어 수집기](native/probe.cpp)
+
+현재 구현 범위는 1순위인 기준선 측정이다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·선택적 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
+
+## 준비
+
+Linux, Git, C++17, Python 3.11 이상, CMake가 필요하다. A100 빌드는 CUDA toolkit과 NVIDIA 드라이버가 필요하다. 아래 명령은 이 저장소 루트에서 실행한다. llama.cpp의 고정 커밋은 `a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5`다. 기존 체크아웃을 덮어쓰지 말고 해당 소스 경로를 지정한다.
+
+```bash
+export LLAMA_SRC="$HOME/llama.cpp"
+git -C "$LLAMA_SRC" rev-parse HEAD
+uv venv --python 3.13 .venv
+source .venv/bin/activate
+uv pip install cmake ninja "$LLAMA_SRC/gguf-py"
+python -m unittest discover -s tests -v
+export BUILD="$PWD/build/cpu"
+scripts/build.sh cpu
+```
+
+검증 환경은 Python 3.13.7, NumPy 2.5.5, 로컬 gguf-py 0.19.0, CMake 4.5.1, Ninja 1.13.2다. 빌드 병렬도 기본값은 4이며 `JOBS`로 조절한다.
+
+## CPU 통합 검사
+
+```bash
+mkdir -p runs
+curl -L -f https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M.gguf -o runs/stories15M.gguf
+scripts/smoke.sh runs/stories15M.gguf runs/check-dense
+scripts/smoke.sh runs/stories15M.gguf runs/check-moe moe
+```
+
+공개 소형 모델 SHA256을 검사한다. 첫 실행은 Stories15M의 BF16과 Q8_0을 평가한다. 두 번째는 같은 tokenizer와 임의 가중치로 GDN 한 층, full attention 한 층, 층마다 16개 중 8개 expert를 선택하는 작은 qwen35moe를 생성한다. 두 번 독립적으로 만든 Q8_0의 블록 코드·스케일·레이어·출력 지표 일치를 검사한다. 합성 모델의 태스크 정답률, 소형 모델의 처리량은 성능 판단에서 제외한다. 두 실행 모두 127.0.0.1의 임시 포트에 llama-server를 띄우고 종료한다.
+
+## A100 기준선
+
+준비할 입력은 R0 BF16, [R1 공식 Q8_0](https://huggingface.co/ggml-org/Qwen3.5-35B-A3B-GGUF/tree/main), [R3 Unsloth Q8_0](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/tree/main), 평가 텍스트, 태스크 JSONL이다. R0는 동일 원본 revision에서 고정한 llama.cpp의 convert_hf_to_gguf.py로 변환한 텍스트 모델을 권장한다. 분할 GGUF는 첫 번째 파일을 지정하고 나머지 조각도 같은 폴더에 둔다. 사용자가 지정한 배포 경로를 R1/R3으로 기록하므로 배포처와 revision은 별도로 확인한다.
+
+```bash
+export BUILD="$PWD/build/a100"
+scripts/build.sh a100
+python -m qbench --bin "$BUILD/bin" --gpu 0 \
+    --bf16 /data/R0-BF16.gguf \
+    --official /data/ggml-org/Qwen3.5-35B-A3B-Q8_0.gguf \
+    --unsloth /data/unsloth/Qwen3.5-35B-A3B-Q8_0.gguf \
+    --corpus /data/dev.txt --tasks /data/dev.jsonl \
+    --out runs/a100-dev-001
+```
+
+- `--candidate`로 같은 텐서 구성의 후보 GGUF를 추가할 수 있다. 기본 R2는 실행마다 R0에서 자동 생성한다. 출력은 새 디렉터리만 허용한다. 실패하면 manifest 상태와 원본 로그를 확인한다.
+- 기본값은 실제 입력 2048, 출력 256, 단일 요청, warm-up 2회, 측정 10회다. `--server-ctx`는 프롬프트와 출력 합보다 크게 지정한다. 질의는 미리 렌더링된 토큰으로 고정한다. 속도 실험은 EOS를 무시하고 정해진 길이를 채운다. 과제에서는 EOS를 허용한다.
+- `--ctx 2048 --chunks 4`는 첫 8,192개 토큰을 사용한다. llama-perplexity는 각 블록 후반의 1,023개 위치에서 다음 토큰을 평가하므로 실제 채점량은 4,092개다. 실제 채점량과 전체 입력량을 구분한다. 텍스트는 최소 max(2, chunks) × ctx 토큰 이상이어야 한다. 처음 `--probe 128`개 토큰으로 누적 레이어 오차와 라우팅을 측정한다.
+- 기준 로그를 저장하는 동안 어휘 248,320 기준 채점 토큰당 약 497 KB가 필요하다. 기본 설정에서 약 2 GB, 100만 채점 토큰에서 약 497 GB가 필요하다. 기본적으로 완료 후 임시 기준 로그만 지운다. 보존하려면 `--keep-kld`를 준다. 큰 평가는 입력을 나누고 채점 토큰 수를 기준으로 NLL을 합산한다. 조각별 p99.9를 평균해서 전체 p99.9로 사용하지 않는다.
+- A100 80GB 장치, 고정 소스 커밋, 전체 레이어 GPU offload, 모델 구조, tokenizer 메타데이터, 실제 과제 토큰, 요청별 캐시·출력 길이를 확인한다. KV는 FP16, Flash Attention은 on을 요청한다. CUDA Graph 적용과 실제 커널 선택은 별도 프로파일 검증이 필요하다.
+
+## 태스크 입력
+
+한 줄에 한 문항이며 `id`는 전체 파일에서 고유해야 한다. [입력 예제](examples/smoke.jsonl)는 채점기 테스트 전용이다.
+
+```json
+{"id":"math-01","task":"arithmetic","mode":"number","prompt":"3 + 5 = ","answer":"8","max_tokens":16}
+```
+
+`prompt`는 동일한 chat template과 thinking 설정으로 미리 렌더링한 문자열이다. `choice`는 첫 대문자 선택지, `number`는 마지막 숫자 문자열(천 단위 쉼표 제거), `exact`는 양끝 공백 제거 후 완전 일치로 채점한다. 숫자 정답은 같은 표기로 준비한다. 외부 벤치마크를 자동 다운로드하거나 생성 코드를 실행하지 않는다. HumanEval 실행 및 공식 벤치마크별 프롬프트·파서는 별도의 최종 검증 단계다.
+
+## 결과 해석
+
+| 파일 | 확인할 내용 |
+|---|---|
+| summary.md | 모델별 PPL, 평균 KL, p99.9, Top-1 일치율, 처리량, 과제 점수, 복원 오차와 비트 일치율 |
+| manifest.json | 실행 설정, 입력·바이너리 해시, 상태, 채점 토큰 수, 레이어별 MSE/NRMSE와 router overlap, paired_tasks의 정답 손실·회복 및 %p 변화 |
+| 각 모델의 gguf.json, weights.json | 파일 SHA256, dtype, shape, 텐서별 오차, 누락 텐서. 전체 MSE는 대응되는 원소 수로 가중 |
+| 각 모델의 samples.jsonl, answers.jsonl | 반복별 생성 결과, 서버 처리 시간과 토큰 수, 클라이언트 첫 내용 도착 시간과 SSE 간격, 문항별 정오 |
+| 각 모델의 layers/, *.log, commands.json | 레이어·라우터 원본, 실행 명령, llama.cpp 로그 |
+| prompt.json, task-token-ids.json | 서버에 직접 넣은 고정 토큰 ID |
+
+- KL은 llama-perplexity가 저장한 16비트 압축 기준 분포와 비교한다. R0 자기 비교도 0과 조금 다를 수 있다. Top-1은 다음 토큰 일치율이다.
+- PP와 decode는 서버가 보고한 tok/s다. E2E는 생성 토큰 수를 요청 전송부터 마지막 SSE 종료 이벤트까지의 시간으로 나눈 값이다. 서버의 토큰 간격과 클라이언트의 내용 도착 간격을 구분한다. GPU 메모리는 서버 실행 중 200ms마다 표집한 장치 전체 사용량이다. 전용 GPU에서 측정하며 표집 사이의 순간 피크는 놓칠 수 있다.
+- 속도 CV가 3%를 넘으면 재측정 표시를 남긴다. CPU smoke와 단일 요청 기준선은 최종 채택 판정을 내리지 않는다. 동시 부하, 교차 반복과 통계 판정, 전체 데이터셋 평가는 [후속 실험](docs/experiment.md) 범위다.
