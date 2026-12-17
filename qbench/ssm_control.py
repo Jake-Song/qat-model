@@ -1,4 +1,4 @@
-"""Isolate the official GGUF's unquantized SSM A values in a new R2 copy."""
+"""Isolate the Unsloth GGUF's unquantized SSM A values in a new R2 copy."""
 import json
 from pathlib import Path
 import shutil
@@ -67,7 +67,7 @@ def measure(run, dest):
         return [json.loads(s) for s in (directory / "answers.jsonl").read_text().splitlines()]
 
     actual = read(dest)
-    for label in ("R1", "R2"):
+    for label in ("R3", "R2"):
         baseline = read(run / label)
         stats[label] = dict(same_quality=stats["quality"] == manifest["models"][label]["quality"],
                             identical_answers=sum(a["text"] == b["text"] for a, b in zip(actual, baseline)),
@@ -83,4 +83,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "measure":
         measure(*map(Path, sys.argv[2:]))
     else:
-        raise SystemExit("patch R2 R1 OUT or measure RUN OUT")
+        raise SystemExit("patch R2 R3 OUT or measure RUN OUT")

@@ -16,13 +16,9 @@ struct capture {
 static bool collect(ggml_tensor * t, bool ask, void * user) {
     auto & state = *static_cast<capture *>(user);
     const std::string name(t->name);
-    const bool hidden = name.rfind("l_out-", 0) == 0;
-    const bool router = name.rfind("ffn_moe_topk-", 0) == 0;
-    if (ask) return hidden || router;
+    if (ask) return name.rfind("l_out-", 0) == 0;
 
-    // The selected top-k IDs can be a strided view of the full argsort.
-    if (t->type != (hidden ? GGML_TYPE_F32 : GGML_TYPE_I32) ||
-        t->nb[0] != 4 || t->ne[1] != state.n || t->ne[2] != 1 || t->ne[3] != 1) {
+    if (t->type != GGML_TYPE_F32 || t->nb[0] != 4 || t->ne[1] != state.n || t->ne[2] != 1 || t->ne[3] != 1) {
         std::cerr << "Unexpected activation layout: " << name << '\n';
         state.ok = false;
         return false;

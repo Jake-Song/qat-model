@@ -27,8 +27,11 @@ def field_hash(reader, prefix, *, unpadded=False):
     h = sha256()
     for name, field in sorted(reader.fields.items()):
         if name.startswith(prefix):
-            if unpadded and (name == "tokenizer.ggml.padding_token_id" or
-                             (name == "tokenizer.ggml.add_bos_token" and not field.contents())):
+            # Explicit false flags equal llama.cpp's qwen35 defaults. NFC can change
+            # the IDs of unnormalized text, so server.evaluate compares every task ID.
+            if unpadded and (name in ("tokenizer.ggml.padding_token_id", "tokenizer.ggml.normalizer.nfc") or
+                             (name in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
+                                       "tokenizer.ggml.clean_spaces") and not field.contents())):
                 continue
             size = sum(p.nbytes for p in field.parts)
             h.update(reader.data[field.offset:field.offset + size])
@@ -50,11 +53,13 @@ def inspect(path):
             n_mtp = mtp.contents() if mtp else 0
             pad = reader.get_field("tokenizer.ggml.padding_token_id")
             bos = reader.get_field("tokenizer.ggml.add_bos_token")
+            nfc = reader.get_field("tokenizer.ggml.normalizer.nfc")
             meta = dict(architecture=arch, width=width, nextn_layers=n_mtp,
                         tokenizer=field_hash(reader, "tokenizer.ggml."),
                         unpadded_tokenizer=field_hash(reader, "tokenizer.ggml.", unpadded=True),
                         padding_token_id=pad.contents() if pad else None,
                         add_bos_token=bos.contents() if bos else None,
+                        normalizer_nfc=nfc.contents() if nfc else None,
                         template=field_hash(reader, "tokenizer.chat_template"),
                         layers=reader.get_field(f"{arch}.block_count").contents() - n_mtp,
                         vocab=len(reader.get_field("tokenizer.ggml.tokens").data))
@@ -83,7 +88,7 @@ def ggml_shape(shape):
 def check_compatible(ref, other):
     for key in ("architecture", "tokenizer", "width", "layers", "vocab"):
         # No padded prompts. server.evaluate also checks each actual prompt ID.
-        if (key == "tokenizer" and ref["architecture"] == "qwen35moe" and
+        if (key == "tokenizer" and ref["architecture"] == "qwen35" and
                 ref.get("unpadded_tokenizer") and
                 ref["unpadded_tokenizer"] == other.get("unpadded_tokenizer")):
             continue
@@ -117,7 +122,7 @@ def weight_errors(ref, quant, threads=1):
         step = max(1, (1 << 20) // int(src.shape[0]))
         for i in range(0, len(a), step):
             # gguf splits 2D inputs every 16 rows. A single logical row of
-            # complete blocks avoids thousands of Python calls per MoE tensor.
+            # complete blocks avoids thousands of Python calls per tensor.
             x = gguf.dequantize(a[i:i+step].reshape(1, -1), src.tensor_type).astype(np.float64)
             y = gguf.dequantize(b[i:i+step].reshape(1, -1), dst.tensor_type).astype(np.float64)
             np.subtract(x, y, out=y)

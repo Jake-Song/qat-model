@@ -1,30 +1,31 @@
-# 양자화 기법과 측정 방법
+# Qwen3.5-4B 양자화 기법과 측정 방법
 
-[실험 계획](experiment.md) · [A100 실측 결과](a100-dev16.md) · [변환기 코드](../native/quantize/)
+[실험 계획](experiment.md) · [실행 방법](../README.md) · [변환기 코드](../native/quantize/) · [평가 도구](../qbench/__main__.py)
 
-평가 모델은 **Qwen3.5-35B-A3B**다. 약 347억 개 파라미터, 40개 층이며 층마다 expert 256개 중 8개를 선택하는 MoE다. 평가 장비는 A100 80GB 한 장이다. 2026-12-18 기준으로 정리했다.
+평가 모델은 **Qwen3.5-4B**의 텍스트 모델이다. 약 42억 개 파라미터, 32개 층이며 MoE가 아닌 일반(dense) 모델이다. 추론 엔진은 llama.cpp, 파일 형식은 GGUF다. 2026-12-18 기준으로 정리했다.
 
 ## 요약
 
+- **Qwen3.5-4B의 정확도와 속도는 아직 측정하지 않았다.** 변환만 확인했으며, `mse`는 가중치 복원 오차를 16.6% 줄였다. 먼저 BF16과 기본 Q8_0의 기준선을 측정한다.
 - 현재 구현은 **Q8_0 한 포맷에 변환 방식 3가지**다. 모두 가중치만 보는 PTQ(학습 후 양자화)이며 QAT, GPTQ, AWQ는 없다.
-- 개발 평가에서 두 후보 모두 가중치 MSE는 줄었지만 평균 KL이 나빠졌다. **기본 Q8_0(R2)을 유지한다.**
-- 다음 정확도 실험은 **활성값 가중 MSE**다. 이후 expert별 스케일 최적화, GPTQ 순으로 진행한다.
 - batch=1의 주 지표는 정확도는 **BF16 대비 평균 KL**, 속도는 **decode tok/s**다.
 
 ## 비교 모델
 
 | ID | 모델 | 역할 |
 |---|---|---|
-| R0 | 원본 BF16 | 정확도의 기준 |
+| R0 | Qwen3.5-4B BF16 | 정확도의 기준 |
 | R1 | llama.cpp 공식(ggml-org) Q8_0 | 일반 사용자가 받는 기본 모델 |
 | **R2** | R0에서 `llama-quantize`로 직접 만든 기본 Q8_0 | **새 양자화 방식의 비교 기준** |
 | R3 | Unsloth Q8_0 | 배포처에 따른 차이 확인 |
-| R4 | Unsloth UD-Q8_K_XL | 용량이 더 큰 참고 모델. 미측정 |
+| R4 | Unsloth UD-Q8_K_XL | 용량이 더 큰 참고 모델 |
 | C | R0에서 새 방식으로 만든 후보(`fp16`, `mse`) | 평가 대상 |
 
-모두 Qwen3.5-35B-A3B의 텍스트 모델이다. R2와 C는 같은 원본에서 만들고 양자화하지 않는 텐서도 같다. 따라서 둘의 정확도 차이는 양자화 방식의 차이로 볼 수 있다. 이 문서의 "R2 대비 평균 KL +8.49%"는 BF16과의 평균 KL이 R2보다 8.49% 크다는 뜻이다.
+R2와 C는 같은 원본에서 만들고 양자화하지 않는 텐서도 같다. 따라서 둘의 정확도 차이는 양자화 방식의 차이로 볼 수 있다.
 
-## 1. 현재 구현
+## 1. 현재 구현과 배포 모델
+
+### 직접 구현한 방식
 
 Q8_0은 가중치 32개마다 FP16 스케일 1개와 INT8 코드 32개를 저장한다. 블록당 34바이트다.
 
@@ -34,52 +35,55 @@ Q8_0은 가중치 32개마다 FP16 스케일 1개와 INT8 코드 32개를 저장
 | `fp16` | AbsMax | RTN, 저장된 FP16 스케일 기준 | [scale_fp16.cpp](../native/quantize/scale_fp16.cpp) |
 | `mse` | 블록 MSE가 최소인 값을 탐색 | RTN | [scale_mse.cpp](../native/quantize/scale_mse.cpp) |
 
-R2 대비 [A100 개발 평가](a100-dev16.md) 결과는 다음과 같다.
+### 공식판과 Unsloth의 방식
 
-| 방식 | 가중치 MSE | 평균 KL | PPL | 판정 |
+| 배포본 | 방식 | imatrix 보정 |
+|---|---|---|
+| [ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) Q8_0 | `llama-quantize` 기본 Q8_0 | 사용 안 함 |
+| ggml-org Q4_K_M | 전체를 Q4_K로 하고 `attn_`, `ssm_` 텐서만 Q8_0으로 지정 | 사용 안 함 |
+| [Unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) Q8_0 | llama.cpp 기본 Q8_0 | 기록은 있으나 Q8_0 변환에는 쓰이지 않음 |
+| Unsloth 저정밀도 파일 | 텐서마다 형식을 다르게 고르는 혼합 정밀도 | 사용 |
+
+ggml-org의 방식은 배포처가 공개한 [변환 로그](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/blob/main/convert.log)에서 확인했다. 고정한 llama.cpp의 `quantize_q8_0()`은 imatrix를 받아도 사용하지 않는다. 실제 파일을 비교한 결과 R1은 R2와 파일 전체가 같고, R3은 양자화한 값이 모두 같다([검증 결과](scale-smoke.md#qwen35-4b-변환-결과)).
+
+### Qwen3.5-4B 배포 파일
+
+파일명은 `Qwen3.5-4B-<이름>.gguf`다. 평균 비트는 `파일 크기 × 8 / 파라미터 수`로 계산했다. 실제 형식은 GGUF 헤더에서 확인한 전체 가중치 중 비율이며, 5% 이상인 형식을 최대 4개까지 적었다.
+
+**llama.cpp 공식 (ggml-org)**
+
+| 이름 | 크기 | 평균 비트 | Q8_0 대비 크기 | 실제 형식 |
 |---|---:|---:|---:|---|
-| `fp16` | −0.125% | +23.42% | −0.105% | 탈락 (평균 KL 기준 +2% 초과) |
-| `mse`, 격자 16 | −16.61% | +8.49% | −0.095% | 탈락 (평균 KL 기준 +2% 초과) |
+| Q4_K_M | 3.03GB | 5.77 | 68% | Q4_K 69%, Q8_0 31% |
+| Q8_0 | 4.48GB | 8.53 | 100% | Q8_0 100% |
+| BF16 | 8.42GB | 16.02 | 188% | BF16 100% |
 
-### 공식판과 Unsloth의 양자화
+**Unsloth**
 
-| 배포본 | 방식 | 보정 데이터 | R2와 비교 |
-|---|---|---|---|
-| [ggml-org](https://huggingface.co/ggml-org/Qwen3.5-35B-A3B-GGUF) Q8_0 (R1) | 기본 Q8_0, AbsMax + RTN | 사용 안 함 | 스케일과 복원 가중치가 같음. `ssm_a` 96개 값만 미세하게 다름 |
-| [Unsloth](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF) Q8_0 (R3) | 기본 Q8_0, AbsMax + RTN | 사용 안 함 | 모든 텐서 값이 같음 |
-| Unsloth `UD-*` | Dynamic 2.0. 텐서마다 비트 수를 다르게 정하는 혼합 정밀도 PTQ | imatrix | 미측정 |
-
-고정한 llama.cpp의 `quantize_q8_0()`은 imatrix 가중치를 받아도 사용하지 않는다. Unsloth의 imatrix는 Q8_0 블록의 값에 영향을 주지 않는다. `UD-Q8_K_XL`은 48.69GB로 Q8_0(36.90GB)보다 약 32% 크므로 같은 크기의 비교 대상이 아니다.
-
-### Qwen3.5-35B-A3B 저정밀도 모델
-
-ggml-org는 이 모델을 Q8_0으로만 배포한다. 아래는 [Unsloth 배포본](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/tree/main)이며 파일명은 `Qwen3.5-35B-A3B-<이름>.gguf`다. 평균 비트는 `파일 크기 × 8 / 파라미터 수`로 계산했다. expert 형식은 GGUF 헤더에서 확인했고 전체 expert 가중치에서 차지하는 비율이다.
-
-| 이름 | 크기 | 평균 비트 | Q8_0 대비 크기 | expert 가중치의 실제 형식 |
+| 이름 | 크기 | 평균 비트 | Q8_0 대비 크기 | 실제 형식 |
 |---|---:|---:|---:|---|
-| UD-IQ2_XXS | 10.66GB | 2.46 | 29% | IQ2_XXS 67%, IQ2_S 33% |
-| UD-IQ2_M | 11.39GB | 2.63 | 31% | IQ2_XXS 67%, IQ3_XXS 33% |
-| UD-Q2_K_XL | 12.16GB | 2.81 | 33% | IQ2_XS 65%, IQ3_XXS 34%, IQ4_XS 1% |
-| UD-IQ3_XXS | 13.08GB | 3.02 | 35% | IQ2_S 67%, IQ3_XXS 33% |
-| UD-IQ3_S | 13.58GB | 3.13 | 37% | IQ2_S 67%, IQ3_S 33% |
-| Q3_K_S | 15.27GB | 3.52 | 41% | IQ3_XXS 67%, IQ3_S 33% |
-| Q3_K_M | 16.36GB | 3.78 | 44% | IQ3_XXS 67%, IQ4_XS 33% |
-| UD-Q3_K_XL | 16.60GB | 3.83 | 45% | IQ3_XXS 65%, IQ4_XS 34%, Q5_K 1% |
-| UD-IQ4_XS | 17.49GB | 4.04 | 47% | IQ3_S 67%, IQ4_XS 33% |
-| UD-IQ4_NL | 17.82GB | 4.11 | 48% | IQ3_S 67%, IQ4_NL 33% |
-| UD-Q4_K_L | 20.21GB | 4.66 | 55% | Q4_K 100% |
-| Q4_K_S | 20.67GB | 4.77 | 56% | Q4_K 100% |
-| MXFP4_MOE | 21.59GB | 4.98 | 59% | MXFP4 65%, Q5_K 34%, Q6_K 1% |
-| Q4_K_M | 22.02GB | 5.08 | 60% | Q4_K 67%, Q5_K 33% |
-| UD-Q4_K_XL | 22.24GB | 5.13 | 60% | Q4_K 65%, Q5_K 34%, Q6_K 1% |
-| Q5_K_S | 24.82GB | 5.73 | 67% | Q5_K 100% |
-| Q5_K_M | 26.25GB | 6.06 | 71% | Q5_K 67%, Q6_K 33% |
-| UD-Q5_K_XL | 26.39GB | 6.09 | 72% | Q5_K 65%, Q6_K 34%, Q8_0 1% |
-| UD-Q6_K_S | 28.52GB | 6.58 | 77% | Q6_K 100% |
-| Q6_K | 28.85GB | 6.66 | 78% | Q6_K 100% |
-| UD-Q6_K_XL | 32.07GB | 7.40 | 87% | Q6_K 65%, Q8_0 35% |
-| Q8_0 (R3) | 36.90GB | 8.52 | 100% | Q8_0 100% |
-| UD-Q8_K_XL (R4) | 48.69GB | 11.24 | 132% | Q8_0 67%, F16 33% |
+| UD-IQ2_XXS | 1.52GB | 2.89 | 34% | IQ2_XXS 64%, Q5_K 15%, IQ3_XXS 6%, Q4_K 6% |
+| UD-IQ2_M | 1.76GB | 3.35 | 39% | IQ2_S 58%, Q5_K 21%, IQ3_XXS 13%, IQ3_S 8% |
+| UD-Q2_K_XL | 1.94GB | 3.69 | 43% | Q2_K 40%, Q6_K 15%, Q3_K 15%, IQ3_S 8% |
+| UD-IQ3_XXS | 1.95GB | 3.71 | 43% | IQ3_XXS 71%, Q5_K 15%, Q6_K 6% |
+| Q3_K_S | 2.11GB | 4.01 | 47% | Q3_K 79%, Q6_K 15%, Q4_K 6% |
+| Q3_K_M | 2.29GB | 4.36 | 51% | Q3_K 46%, Q4_K 37%, Q6_K 15% |
+| UD-Q3_K_XL | 2.44GB | 4.63 | 54% | Q4_K 28%, Q3_K 28%, Q6_K 21%, IQ4_XS 13% |
+| IQ4_XS | 2.48GB | 4.71 | 55% | IQ4_XS 78%, Q6_K 15%, Q5_K 6% |
+| IQ4_NL | 2.58GB | 4.91 | 58% | IQ4_NL 78%, Q6_K 15%, Q5_K 6% |
+| Q4_0 | 2.58GB | 4.91 | 58% | Q4_0 76%, Q6_K 15%, Q5_K 6% |
+| Q4_K_S | 2.59GB | 4.93 | 58% | Q4_K 76%, Q6_K 15%, Q5_K 8% |
+| Q4_K_M | 2.74GB | 5.21 | 61% | Q4_K 58%, Q6_K 24%, Q5_K 18% |
+| Q4_1 | 2.78GB | 5.30 | 62% | Q4_1 79%, Q6_K 15%, Q5_K 6% |
+| UD-Q4_K_XL | 2.91GB | 5.54 | 65% | Q4_K 36%, Q5_K 28%, Q6_K 24%, Q8_0 6% |
+| Q5_K_S | 3.02GB | 5.75 | 67% | Q5_K 79%, Q6_K 21% |
+| Q5_K_M | 3.14GB | 5.98 | 70% | Q5_K 58%, Q6_K 42% |
+| UD-Q5_K_XL | 3.25GB | 6.18 | 73% | Q6_K 49%, Q5_K 39%, Q8_0 6%, Q4_K 6% |
+| Q6_K | 3.53GB | 6.71 | 79% | Q6_K 94%, Q8_0 6% |
+| UD-Q6_K_XL | 4.15GB | 7.89 | 92% | Q6_K 57%, Q8_0 37%, F16 6% |
+| Q8_0 | 4.48GB | 8.53 | 100% | Q8_0 100% |
+| UD-Q8_K_XL | 5.95GB | 11.32 | 133% | Q8_0 63%, F16 37% |
+| BF16 | 8.42GB | 16.02 | 188% | BF16 100% |
 
 **이름 읽는 법**
 
@@ -90,17 +94,15 @@ ggml-org는 이 모델을 Q8_0으로만 배포한다. 아래는 [Unsloth 배포�
 | `BF16`, `F16`, `F32` | 양자화하지 않은 부동소수점. 각각 16, 16, 32비트 |
 | `Q2`~`Q8` | 대표 정수 코드의 비트 수. 실제 평균은 스케일과 혼합 형식 때문에 다름 |
 | `_0` | 블록마다 스케일만 저장하는 대칭 양자화. Q8_0은 32개 블록에 8.5비트 |
+| `_1` | 블록마다 스케일과 최솟값을 저장하는 비대칭 양자화 |
 | `_K` | K-quant. 가중치 256개를 큰 블록으로 묶고 그 안의 작은 블록 스케일까지 양자화 |
 | `IQ` | 미리 정한 코드북이나 비선형 값 목록을 쓰는 저비트 형식. 고정한 llama.cpp는 IQ1, IQ2 계열과 IQ3_XXS에 imatrix를 요구함 |
 | `IQ4_NL` | 4비트, 간격이 일정하지 않은 값 16개 사용. NL은 non-linear |
-| `MXFP4` | 4비트 부동소수점 값 32개가 지수 스케일 1개를 공유. 평균 4.25비트 |
-| `MXFP4_MOE` | 주로 expert에 MXFP4를 쓰고 나머지는 다른 형식을 섞은 파일 |
 | `XXS`, `XS`, `S`, `M`, `L`, `XL` | 같은 비트 계열 안의 크기 등급. 뒤로 갈수록 크고 대체로 정확함 |
 | `UD` | Unsloth Dynamic. 텐서마다 형식을 다르게 선택 |
 
-- **이름은 실제 형식과 다를 수 있다.** `UD-IQ4_NL`은 expert의 67%가 3비트 IQ3_S다. 파일을 비교할 때는 이름보다 평균 비트와 실제 형식을 본다.
-- 혼합 파일은 주로 expert의 `down` projection에 더 높은 정밀도를 쓴다. 예를 들어 `Q4_K_M`의 10번 층은 `gate`와 `up`이 Q4_K, `down`이 Q5_K다.
-- 정확도와 속도는 이 저장소에서 아직 측정하지 않았다. 현재 `qbench`의 `--candidate`는 R2와 텐서 형식이 다른 파일을 거부하므로 먼저 수정해야 한다.
+- **이름이 같아도 배포처마다 구성이 다르다.** 공식 Q4_K_M은 Q4_K와 Q8_0을, Unsloth Q4_K_M은 Q4_K, Q5_K, Q6_K를 섞는다. 크기도 3.03GB와 2.74GB로 다르다.
+- 파일을 비교할 때는 이름보다 평균 비트와 실제 형식을 본다.
 
 ## 2. 가중치 양자화 기법
 
@@ -140,45 +142,34 @@ ggml-org는 이 모델을 Q8_0으로만 배포한다. 아래는 [Unsloth 배포�
 3. 역전파에서는 반올림을 통과한 것처럼 기울기를 전달해(STE) 원본 가중치를 갱신한다.
 4. 학습이 끝나면 세 값과 스케일만 저장한다.
 
-앞의 예시 `[0.9, −0.3, 0.05, 0.42]`는 스케일이 평균 절댓값 `0.4175`, 코드가 `[1, −1, 0, 1]`이다. 복원하면 `[0.4175, −0.4175, 0, 0.4175]`가 된다. 오차가 크므로 **처음부터 세 값에 맞춰 학습하는 QAT**가 핵심이다. 이미 학습한 Qwen3.5-35B-A3B를 그대로 변환하면 품질이 크게 떨어질 것으로 예상한다.
+앞의 예시 `[0.9, −0.3, 0.05, 0.42]`는 스케일이 평균 절댓값 `0.4175`, 코드가 `[1, −1, 0, 1]`이다. 복원하면 `[0.4175, −0.4175, 0, 0.4175]`가 된다. 오차가 크므로 **처음부터 세 값에 맞춰 학습하는 QAT**가 핵심이다. 이미 학습한 Qwen3.5-4B를 그대로 변환하면 품질이 크게 떨어질 것으로 예상한다.
 
 llama.cpp에는 두 저장 형식이 있다. `TQ1_0`은 값 5개를 1바이트에 넣어 평균 1.69비트, `TQ2_0`은 값마다 2비트를 써서 평균 2.06비트다. 고정한 버전의 CUDA 백엔드에는 두 형식의 구현이 없어 A100 가속을 기대할 수 없다.
 
 `IQ1_S`(1.56비트)나 Unsloth의 "1.58-bit" DeepSeek-R1은 BitNet과 다르다. 세 값으로 학습한 모델이 아니라 기존 모델을 PTQ로 줄인 것이다.
 
-### MoE에서 주의할 점
-
-- 거의 선택되지 않는 expert는 보정 표본이 부족하다. 레이어 전체 통계와 섞는 방법을 검토한다.
-- AWQ를 쓰려면 FFN 앞 norm을 함께 쓰는 router와 모든 expert에 같은 `s`를 반영해야 한다. 현재 변환기는 Q8_0 외의 텐서를 바꾸지 않는다.
-
 ### 다음 실험 순서
 
-[기존 계획](experiment.md#실험-실행-우선순위)의 5, 6, 8순위다.
-
-1. **활성값 가중 MSE** (5순위): 구현이 비교적 간단하고, 활성값 수집 과정을 다음 단계에도 쓸 수 있다.
-2. **expert별 스케일 최적화** (6순위): expert별 표본 수를 확인하고 부족하면 레이어 통계와 섞는다.
-3. **GPTQ와 AdaRound** (8순위): 입력 간 상관관계와 반올림 방향까지 반영한다.
+1. **기준선**: R0~R3의 정확도와 속도를 측정한다.
+2. **`fp16`, `mse`**: 이미 구현한 두 방식을 4B에 적용한다.
+3. **활성값 가중 MSE**: Unsloth가 공개한 [imatrix](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/imatrix_unsloth.gguf_file)를 가중치로 쓸 수 있는지 먼저 확인한다.
+4. **GPTQ와 AdaRound**: 입력 간 상관관계와 반올림 방향까지 반영한다.
 
 ## 3. 양자화 모델을 만드는 프레임워크
 
-| 프레임워크 | 주요 방법 | 주 출력 형식과 실행 환경 | Qwen3.5-35B-A3B에 적용할 때 |
+| 프레임워크 | 주요 방법 | 주 출력 형식과 실행 환경 | 이 프로젝트에서의 용도 |
 |---|---|---|---|
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-quantize` | RTN, K-quant, IQ, imatrix | GGUF, llama.cpp | **현재 기준 도구.** 바로 사용 가능. GPTQ와 AWQ 없음 |
-| [LLM Compressor](https://github.com/vllm-project/llm-compressor) | GPTQ, AWQ, SmoothQuant, AutoRound, SpinQuant | compressed-tensors, vLLM | [이 모델의 W8A8 INT8 예제](https://github.com/vllm-project/llm-compressor/blob/main/examples/model_free_ptq/qwen3.5_int8.py)가 있음(보정 없는 PTQ). 모든 expert를 보정하는 옵션도 제공 |
-| [GPT-QModel](https://github.com/ModelCloud/GPTQModel) | GPTQ, AWQ, GPTAQ 등 | safetensors, vLLM·SGLang | `qwen3_5_moe` 지원. **MoE를 llama.cpp용 GGUF로 내보내는 기능은 없음** |
-| [AutoRound](https://github.com/intel/auto-round) | 반올림 학습, 개선된 RTN | GGUF, GPTQ·AWQ 형식, vLLM 등 | 구조가 비슷한 Qwen3.6-35B-A3B를 A100에서 약 60분에 처리했다고 안내. GGUF는 실험 기능이며 3비트 외에는 학습 없는 RTN을 권장 |
-| [NVIDIA Model Optimizer](https://github.com/NVIDIA/Model-Optimizer) | PTQ, QAT, 증류 | TensorRT-LLM, vLLM, SGLang | Qwen3.6-35B-A3B의 NVFP4 + 증류 튜토리얼 있음 |
-| [TorchAO](https://github.com/pytorch/ao) | PTQ, QAT | PyTorch | QAT를 직접 구현할 때 검토 |
-| [bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes) | 8비트, 4비트 | PyTorch, Transformers | QLoRA 학습용. GGUF 정확도 비교에는 맞지 않음 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-quantize` | RTN, K-quant, IQ, imatrix | GGUF, llama.cpp | **현재 기준 도구.** GPTQ와 AWQ 없음 |
+| [AutoRound](https://github.com/intel/auto-round) | 반올림 학습, 개선된 RTN | GGUF, GPTQ·AWQ 형식 | 저비트 GGUF의 비교군. GGUF는 실험 기능이며 3비트 외에는 학습 없는 RTN을 권장 |
+| [LLM Compressor](https://github.com/vllm-project/llm-compressor) | GPTQ, AWQ, SmoothQuant, AutoRound, SpinQuant | compressed-tensors, vLLM | vLLM에서 GPTQ와 AWQ의 효과 확인. Qwen3.5 예제 있음 |
+| [GPT-QModel](https://github.com/ModelCloud/GPTQModel) | GPTQ, AWQ, GPTAQ 등 | safetensors, vLLM·SGLang | `qwen3_5` 지원. llama.cpp용 GGUF 내보내기는 Qwen2, Qwen3, Llama만 검증됨 |
+| [NVIDIA Model Optimizer](https://github.com/NVIDIA/Model-Optimizer) | PTQ, QAT, 증류 | TensorRT-LLM, vLLM, SGLang | QAT와 증류를 검토할 때 |
+| [TorchAO](https://github.com/pytorch/ao) | PTQ, QAT | PyTorch | QAT를 직접 구현할 때 |
+| [bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes) | 8비트, 4비트 | PyTorch, Transformers | QLoRA 학습용 |
 
-AutoGPTQ와 AutoAWQ는 저장소가 보관 처리돼 새 작업에는 쓰지 않는다. 지원 여부는 각 README와 문서로 확인했으며 이 모델로 직접 실행하지 않았다.
+AutoGPTQ와 AutoAWQ는 저장소가 보관 처리돼 새 작업에는 쓰지 않는다. 지원 여부는 문서로 확인했으며 직접 실행하지 않았다.
 
-**용도별 선택**
-
-- **Q8_0 연구**: llama.cpp와 현재 C++ 변환기를 유지한다. GPTQ나 AWQ 결과를 이 MoE의 Q8_0 GGUF로 바로 내보내는 도구를 찾지 못했으므로 알고리즘은 변환기에 직접 구현한다.
-- **저비트 GGUF**: `llama-quantize --imatrix`로 시작하고 AutoRound를 비교군으로 둔다.
-- **GPTQ와 AWQ의 효과를 먼저 확인**: LLM Compressor나 GPT-QModel로 만들고 vLLM에서 평가한다. 엔진이 달라 llama.cpp의 속도와 직접 비교하지 않는다.
-- **QAT와 증류**: Model Optimizer의 Qwen3.6-35B-A3B 예제부터 검토한다.
+Q8_0의 정확도 개선은 llama.cpp와 현재 C++ 변환기로 진행한다. GPTQ나 AWQ로 계산한 값을 Qwen3.5의 Q8_0 GGUF로 바로 내보내는 검증된 도구를 찾지 못했으므로 변환기에 직접 구현한다.
 
 ## 4. batch=1 측정 방법
 
@@ -192,8 +183,7 @@ AutoGPTQ와 AutoAWQ는 저장소가 보관 처리돼 새 작업에는 쓰지 않
 | **최종 확인** | 과제 정답률 ↑ | 실제 과제의 품질이 유지되는가 |
 | 참고 | PPL, 가중치 MSE | 단독으로 판정하지 않음 |
 
-- PPL과 MSE만으로 고르면 잘못 판단할 수 있다. `fp16`은 둘 다 R2보다 좋았지만 평균 KL은 23% 나빴다.
-- 현재 채점 토큰은 16,368개라 p99.9 위에 약 16개만 남는다. 이 규모에서는 p99를 함께 본다. 기존 채택 기준의 p99.9는 채점 토큰을 늘린 뒤 판정한다.
+채점 토큰이 1만 6천 개 정도면 p99.9 위에는 약 16개만 남는다. 이 규모에서는 p99를 보고, p99.9는 채점 토큰을 늘린 뒤 판정한다.
 
 ### 속도
 
@@ -204,13 +194,11 @@ AutoGPTQ와 AutoAWQ는 저장소가 보관 처리돼 새 작업에는 쓰지 않
 | 보조 | E2E 시간 ↓ | 요청 하나의 전체 시간 |
 | 보조 | 최대 GPU 메모리 ↓ | 실행에 필요한 메모리 |
 
-입력 2,048토큰, 출력 256토큰에서 R2는 prefill 약 0.56초, decode 약 1.83초다. 전체의 약 77%가 decode다. 긴 입력에 짧게 답하는 용도라면 TTFT를 주 지표로 본다.
-
-동시 처리량, goodput, 부하 중 p95 지연은 batch=1의 측정 대상이 아니다.
+기본 설정은 입력 2,048토큰, 출력 256토큰, 예열 2회, 측정 10회다. 긴 입력에 짧게 답하는 용도라면 TTFT를 주 지표로 본다. 동시 처리량, goodput, 부하 중 p95 지연은 batch=1의 측정 대상이 아니다.
 
 ### 판정 순서
 
-1. 평균 KL로 후보를 거른다. 현재 개발 기준은 R2 대비 악화 2% 이내다.
+1. 평균 KL로 후보를 거른다. 개발 기준은 R2 대비 악화 2% 이내다.
 2. 통과한 후보만 과제 정답률로 확인한다. 같은 문항끼리 비교하고 95% 신뢰구간을 구한다.
 3. decode tok/s와 TTFT가 나빠지지 않았는지 확인한다.
 
@@ -219,11 +207,12 @@ AutoGPTQ와 AutoAWQ는 저장소가 보관 처리돼 새 작업에는 쓰지 않
 | 가중치 양자화 | 추론 커널, 실행 설정 | 평균 KL, 과제 정답률 |
 | 추론 커널 | 같은 GGUF | decode tok/s, TTFT |
 
-같은 Q8_0 형식이면 커널도 같으므로 양자화 방식에 따른 속도 차이는 거의 없어야 한다. 실측 decode도 Q8_0 전 모델에서 139.84~140.13 tok/s였다.
+같은 Q8_0 형식이면 커널도 같으므로 양자화 방식에 따른 속도 차이는 거의 없어야 한다.
 
-## 5. 현재 평가에서 보완할 점
+## 5. 평가에서 보완할 점
 
+- [ ] **저정밀도 후보 허용**: `--candidate`는 R2와 텐서 형식이 다른 파일을 거부한다.
 - [ ] **생성형 과제 추가**: 현재 과제는 최대 8토큰을 답하는 객관식이다. GSM8K와 HumanEval로 긴 생성의 오차 누적을 확인한다.
-- [ ] **문항 수 확대**: 현재 295문항이며 KMMLU 정답률 차이의 95% 신뢰구간 반폭은 약 2.7%p다. 0.5%p로 줄이려면 대략 6,000문항이 필요하다. 후보와 R2의 정오가 갈린 비율을 약 4%로 가정한 추정이다.
-- [ ] **TTFT를 요약표에 추가**: `first_content_ms`로 [반복별 기록](../benchmarks/a100-dev16/timings.csv)에는 있지만 [요약표](../benchmarks/a100-dev16/summary.md)에는 없다.
+- [ ] **문항 수 확대**: 현재 295문항이다. 두 모델의 정오가 4% 문항에서 갈린다고 가정하면 정답률 차이의 95% 신뢰구간 반폭을 0.5%p로 줄이는 데 약 6,000문항이 필요하다.
+- [ ] **TTFT를 요약표에 추가**: 값은 이미 `first_content_ms`로 기록한다.
 - [ ] **측정 순서 교차**: R2와 후보를 번갈아 측정해 온도와 장치 상태의 영향을 줄인다.

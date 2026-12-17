@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sqlite3
 import struct
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import unittest
 import gguf
 import numpy as np
 
-from qbench import gates, metrics, server, weights
+from qbench import gates, metrics, profile, server, weights
 from qbench.__main__ import check_offload, load_tasks
 
 
@@ -65,7 +66,7 @@ class TestBaseline(unittest.TestCase):
         self.assertEqual(weights.bit_match(x, {"a": block(1, 255)})["code_match"], 0)
 
     def test_compatibility(self):
-        meta = dict(architecture="qwen35moe", tokenizer="a", width=1, layers=1,
+        meta = dict(architecture="qwen35", tokenizer="a", width=1, layers=1,
                     vocab=8, tensors={"a": dict(shape=[2])})
         for mismatch in [dict(tokenizer="b"), dict(tensors={"a": dict(shape=[1])})]:
             with self.assertRaises(ValueError):
@@ -75,11 +76,28 @@ class TestBaseline(unittest.TestCase):
         with self.assertRaises(ValueError):
             weights.check_compatible(unpadded, unpadded | dict(tokenizer="b", unpadded_tokenizer="x"))
 
-    def test_router(self):
-        ref = np.array([[0, 1, 2, 3]])
-        self.assertEqual(metrics.router_overlap(ref, np.array([[3, 1, 0, 7]])), .75)
-        with self.assertRaises(ValueError):
-            metrics.router_overlap(ref, np.array([[3, 1, 1, 0]]))
+    def test_tokenizer_flags(self):
+        def hashes(directory, **flags):
+            path = Path(directory) / "model.gguf"
+            out = gguf.GGUFWriter(path, "qwen35")
+            out.add_token_list(["a", "b"])
+            for key, value in flags.items():
+                (out.add_bool if isinstance(value, bool) else out.add_uint32)("tokenizer.ggml." + key, value)
+            out.write_header_to_file()
+            out.write_kv_data_to_file()
+            out.write_tensors_to_file()
+            out.close()
+            reader = gguf.GGUFReader(path)
+            return [weights.field_hash(reader, "tokenizer.ggml.", unpadded=x) for x in (False, True)]
+
+        with TemporaryDirectory() as d:
+            full, core = hashes(d)
+            other = hashes(d, padding_token_id=1, add_bos_token=False, add_eos_token=False,
+                           clean_spaces=False, **{"normalizer.nfc": True})
+            self.assertNotEqual(full, other[0])
+            self.assertEqual(core, other[1])
+            self.assertNotEqual(core, hashes(d, add_eos_token=True)[1])
+            self.assertNotEqual(core, hashes(d, eos_token_id=1)[1])
 
     def test_parsing(self):
         log = """Mean PPL(Q) : 2.10 ± 0.5
@@ -118,14 +136,39 @@ Same top p: 94.01 ± 1 %"""
             with self.assertRaises(ValueError):
                 load_tasks(p)
 
+    def test_profile_summary(self):
+        phases = [f"decode_{n}" for n in (1, 2, 4, 7, 8, 9, 12, 16, 32, 64, 128)]
+        phases += ["prefill_2048", "mixed_40_2008"]
+        with TemporaryDirectory() as d:
+            db = sqlite3.connect(Path(d) / "r2.sqlite")
+            db.execute("CREATE TABLE NVTX_EVENTS (text, start, end)")
+            db.execute("CREATE TABLE StringIds (id, value)")
+            db.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (shortName, start, end, graphId)")
+            db.execute("INSERT INTO StringIds VALUES (1, 'mul_mat_vec_q')")
+            for i, phase in enumerate(p for p in phases for _ in range(3)):
+                db.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?)", (phase, 100*i, 100*i + 90))
+                for start in (10, 50):
+                    db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (1, ?, ?, 7)",
+                               (100*i + start, 100*i + start + 20))
+            db.commit()
+            result = profile.summarize(Path(d))
+            self.assertEqual(len(result), 13)
+            self.assertEqual(result["decode_8"][0], dict(graph_nodes=2, calls={"mul_mat_vec_q": 2},
+                                                         kernel_ns={"mul_mat_vec_q": 40}, range_ns=90))
+            db.execute("DELETE FROM NVTX_EVENTS WHERE text = 'decode_8'")
+            db.commit()
+            db.close()
+            with self.assertRaises(ValueError):
+                profile.summarize(Path(d))
+
     def test_offload_and_noise(self):
         with TemporaryDirectory() as d:
             log = Path(d) / "gpu.log"
-            for text in ("", "offloaded 5/41 layers to GPU"):
+            for text in ("", "offloaded 5/33 layers to GPU"):
                 log.write_text(text)
                 with self.assertRaises(ValueError):
                     check_offload(log)
-            log.write_text("offloaded 41/41 layers to GPU")
+            log.write_text("offloaded 33/33 layers to GPU")
             check_offload(log)
         row = dict(prefill_tps=1, decode_tps=1, e2e_output_tps=1, e2e_ms=1, first_content_ms=1)
         self.assertFalse(metrics.summarize([row, row])["repeat_recommended"])

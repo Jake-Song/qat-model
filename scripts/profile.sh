@@ -10,5 +10,4 @@ nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none --cpuctxsw=
     --capture-range=cudaProfilerApi --capture-range-end=stop -o "$out/r2" \
     "$bin" "$model" "$corpus" > "$out/trace.log" 2>&1
 nsys export --type sqlite --output "$out/r2.sqlite" "$out/r2.nsys-rep" >> "$out/trace.log" 2>&1
-"$bin" "$model" "$corpus" "$out/routes.csv" > "$out/audit.log" 2>&1
 python -m qbench.profile "$out" > "$out/profile.json"

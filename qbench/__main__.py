@@ -195,9 +195,8 @@ def measure(args, run):
     meta, ref = weights.inspect(paths["R0"])
     if "BF16" not in meta["types"] or set(meta["types"]) - {"F32", "F16", "BF16"}:
         raise ValueError("R0 must be a high-precision BF16 reference")
-    moe = meta["architecture"] == "qwen35moe"
-    if not args.smoke and not (moe and meta["width"] == 2048 and meta["layers"] == 40):
-        raise ValueError("Expected Qwen3.5-35B-A3B")
+    if not args.smoke and (meta["architecture"], meta["width"], meta["layers"]) != ("qwen35", 2560, 32):
+        raise ValueError("Expected Qwen3.5-4B")
     cache = out / "teacher.kld"
     size = metrics.kld_size(args.ctx, args.chunks, meta["vocab"])
     run["kld_bytes"] = size
@@ -316,7 +315,7 @@ def measure(args, run):
                              ngl, str(args.threads)]
         run_cmd(commands["probe"], folder / "probe.log", not args.smoke)
         result["layers"] = metrics.layer_stats(out / "R0/layers", layers, args.probe,
-                                                meta["layers"], meta["width"], moe)
+                                                meta["layers"], meta["width"])
         print(f"{tag}: fixed-length generation and task scoring", flush=True)
         commands["server"] = [args.bin / "llama-server", *common, "-c", str(args.server_ctx)]
         log = folder / "server.log"

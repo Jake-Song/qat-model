@@ -8,12 +8,12 @@ mkdir "$out"
 extra=()
 case "${3:-dense}" in
     dense) ;;
-    moe)
-        python tests/tiny_moe.py "$fixture" "$out/synthetic.gguf"
+    hybrid)
+        python tests/tiny_hybrid.py "$fixture" "$out/synthetic.gguf"
         fixture="$out/synthetic.gguf"
         extra=(--candidate "$out/control.gguf")
         ;;
-    *) echo 'Choose dense or moe' >&2; exit 2 ;;
+    *) echo 'Choose dense or hybrid' >&2; exit 2 ;;
 esac
 "$bin/llama-quantize" "$fixture" "$out/ref.gguf" BF16 >"$out/bf16.log" 2>&1
 if [[ ${#extra[@]} -gt 0 ]]; then

@@ -41,14 +41,7 @@ def parse_kl(text):
     return result
 
 
-def router_overlap(a, b, experts=256):
-    for ids in (a, b):
-        if ids.min() < 0 or ids.max() >= experts or (np.diff(np.sort(ids), axis=1) == 0).any():
-            raise ValueError("Invalid router top-k")
-    return float((a[:, :, None] == b[:, None, :]).any(axis=2).mean())
-
-
-def layer_stats(base, dst, n, layers, width, moe):
+def layer_stats(base, dst, n, layers, width):
     def load(folder, name, dtype, size):
         data = np.fromfile(folder / f"{name}-{i}.bin", dtype=dtype).reshape(n, size)
         if not np.isfinite(data).all():
@@ -60,11 +53,7 @@ def layer_stats(base, dst, n, layers, width, moe):
         a, b = [load(p, "l_out", "<f4", width).astype(np.float64) for p in (base, dst)]
         mse = np.mean((a - b)**2)
         energy = np.mean(a**2)
-        item = dict(layer=i, mse=mse, nrmse=np.sqrt(mse / energy) if energy else None)
-        if moe:
-            item["router_overlap"] = router_overlap(*[
-                load(p, "ffn_moe_topk", "<i4", 8) for p in (base, dst)])
-        result.append(item)
+        result.append(dict(layer=i, mse=mse, nrmse=np.sqrt(mse / energy) if energy else None))
     return result
 
 
