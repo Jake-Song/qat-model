@@ -1,4 +1,4 @@
-// Kernels written for this runner: GGUF Q4_K / Q8_0 matrix-vector products, the Q4_K embedding
+// Kernels written for this runner: quantized matrix-vector products, the Q4_K embedding
 // lookup, a CUDA-core attention for GPUs without BF16 tensor cores, and a KL comparison against
 // llama-perplexity's stored reference log-probabilities.
 #pragma once
@@ -25,7 +25,7 @@ static_assert(sizeof(BlockQ4K) == 144, "Q4_K layout");
 
 constexpr int gemv_threads = 256;
 
-enum class Weight { q4k, q8 };
+enum class Weight { q4k, q8, q3k, q2k, tq1 };
 enum class Out { bf16, f32, swiglu };
 
 // A matrix as the GEMV reads it. Q4_K keeps ggml's blocks. Q8_0 is split at load into the
@@ -34,7 +34,13 @@ struct Matrix {
     const void* data = nullptr;
     const __half* scales = nullptr;
     int rows = 0, cols = 0;
+    Weight type = Weight::q4k;
 };
+} // namespace quant
+
+#include "lowbit.cuh"
+
+namespace quant {
 
 __device__ inline void scale_min(int j, const uint8_t* q, float& sc, float& m) {
     if (j < 4) {
@@ -121,10 +127,12 @@ __device__ inline void piece_load(const Matrix& m, int row, int u, int4& code, i
                           (size_t(row) * (K / 256) + u / 8) * sizeof(BlockQ4K);
         head = __ldg(reinterpret_cast<const int4*>(blk));
         code = __ldg(reinterpret_cast<const int4*>(blk + 16 + 32 * (u / 2 % 4) + 16 * (u % 2)));
-    } else {
+    } else if constexpr (W == Weight::q8) {
         code = __ldg(reinterpret_cast<const int4*>(reinterpret_cast<const int8_t*>(m.data) +
                                                    size_t(row) * K + u * 16));
         head.x = __ldg(reinterpret_cast<const unsigned short*>(m.scales) + size_t(row) * (K / 32) + u / 2);
+    } else {
+        lowbit_load<W, K>(m, row, u, code, head);
     }
 }
 
@@ -156,7 +164,7 @@ __device__ inline float piece_math(int u, int4 code, int4 head, const int8_t* q,
         const float2 a0 = ds[at / 16], a1 = ds[at / 16 + 2];
         return d.x * (float(scv & 0xFF) * a0.x * float(dlo) + float(scv >> 8) * a1.x * float(dhi)) -
                d.y * (float(mv & 0xFF) * a0.y + float(mv >> 8) * a1.y);
-    } else {
+    } else if constexpr (W == Weight::q8) {
         const int4 a = *reinterpret_cast<const int4*>(q + u * 16);
         const int aw[4] = {a.x, a.y, a.z, a.w};
         int dot = 0;
@@ -164,6 +172,8 @@ __device__ inline float piece_math(int u, int4 code, int4 head, const int8_t* q,
         for (int k = 0; k < 4; ++k)
             dot = __dp4a(words[k], aw[k], dot);
         return __half2float(__ushort_as_half((unsigned short)head.x)) * ds[u].x * float(dot);
+    } else {
+        return lowbit_dot<W>(u, code, head, q, ds);
     }
 }
 
@@ -178,7 +188,7 @@ template <Weight W, int K, Out O, int L, bool Pre = false, int Threads = gemv_th
 __global__ void __launch_bounds__(Threads)
     gemv(Matrix m, Matrix up, const B* __restrict__ x, void* __restrict__ y,
          const int8_t* __restrict__ pq = nullptr, const float2* __restrict__ pds = nullptr) {
-    constexpr int pieces = W == Weight::q4k ? K / 32 : K / 16, rows_per_block = Threads / L;
+    constexpr int pieces = W == Weight::q8 ? K / 16 : K / 32, rows_per_block = Threads / L;
     static_assert(Threads % 32 == 0, "quantization requires full warps");
     constexpr int per = (pieces + L - 1) / L, mats = O == Out::swiglu ? 2 : 1;
     static_assert(32 % L == 0, "a row's lanes must sit in one warp");

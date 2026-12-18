@@ -1,4 +1,4 @@
-"""Layer-wise Q4_K quantization-aware training of every FFN against the BF16 teacher.
+"""Layer-wise FFN quantization-aware training against the BF16 teacher.
 
 The student keeps the base GGUF's other tensors. Each FFN is trained on the student's own
 hidden states to reproduce the teacher's block output, so it also absorbs earlier errors.
@@ -8,39 +8,56 @@ import json
 from pathlib import Path
 import time
 
+import gguf
 import numpy as np
 import torch
 
-from . import gptq, model, q4k
+from . import gptq, lowbit, model, q4k
 
 FFN = ("ffn_gate", "ffn_up", "ffn_down")
 
 
-class FakeQ4K(torch.nn.Module):
-    """Fixed ggml scales and mins, trainable latent position of each weight on the grid."""
+class FakeQuant(torch.nn.Module):
+    """Fixed GGUF scales and mins, trainable latent position of each weight on the grid."""
 
-    def __init__(self, data, weight):
+    def __init__(self, data, weight, kind):
         super().__init__()
         self.rows, self.cols = weight.shape
-        self.fields = [t.cuda() for t in q4k.unpack(data)]
-        d, dmin, ls, lm, codes = self.fields
-        self.scale, self.low = d * ls, dmin * lm
-        w = weight.reshape(-1, 8, 32)
+        self.grid = None
+        if kind == "int4":
+            self.fields = [t.to(weight.device) for t in q4k.unpack(data)]
+            d, dmin, ls, lm, codes = self.fields
+            self.scale, self.low, self.limit = d * ls, dmin * lm, 15
+        else:
+            self.grid, codes = lowbit.unpack(kind, data, weight.device)
+            self.scale, self.low, self.limit = self.grid.scale, self.grid.low, lowbit.LIMIT[kind]
+        w = weight.reshape(codes.shape)
         latent = torch.where(self.scale != 0, (w + self.low) / self.scale, 0.)
         # Start inside the cell chosen by GPTQ, as close to the original weight as possible.
-        self.latent = torch.nn.Parameter(latent.clamp(codes - .49, codes + .49).clamp(0, 15))
+        self.latent = torch.nn.Parameter(latent.clamp(codes - .49, codes + .49).clamp(0, self.limit))
 
     def forward(self):
         return self.value(self.latent + (self.codes() - self.latent).detach())
 
     def codes(self):
-        return self.latent.round().clamp(0, 15)
+        return self.latent.round().clamp(0, self.limit)
 
     def value(self, codes):
         return (self.scale * codes - self.low).reshape(self.rows, self.cols)
 
     def export(self):
+        if self.grid is not None:
+            return self.grid.pack(self.codes(), self.rows)
         return q4k.pack(*self.fields[:4], self.codes(), self.rows)
+
+
+def init_embedding(dest, ids, data, tensor_type):
+    """Gather only the training rows, including for a memory-mapped GPTQ embedding."""
+    dest = dest.reshape(-1, dest.shape[-1])
+    ids = ids.reshape(-1)
+    for r in range(0, len(ids), 8192):
+        span = slice(r, r + 8192)
+        dest[span] = gguf.dequantize(data[ids[span]], tensor_type).reshape(-1, dest.shape[1])
 
 
 def batches(array, rows, size):
@@ -61,7 +78,7 @@ def evaluate(weights, norm, a, t, first):
 
 
 def train_layer(args, i, teacher, base, files, log):
-    n, seq = files["ht"].shape[:2]
+    n = len(files["ht"])
     first = n - args.val
     tw = teacher.block(i)
     sw = base.block(i, skip=FFN)
@@ -74,7 +91,8 @@ def train_layer(args, i, teacher, base, files, log):
             a = model.mixer(sw, x)
             files["a"][j:j + len(x)] = a.half().cpu().numpy()
             if j < first:
-                y = model.rms(a, norm).reshape(-1, 2560)
+                # The calibration batch can straddle the validation boundary.
+                y = model.rms(a[:first - j], norm).reshape(-1, 2560)
                 grams[0].addmm_(y.T, y)
                 z = torch.nn.functional.silu(y @ tw["ffn_gate"].T) * (y @ tw["ffn_up"].T)
                 grams[1].addmm_(z.T, z)
@@ -84,11 +102,18 @@ def train_layer(args, i, teacher, base, files, log):
         stats = dict(layer=i, base=evaluate([base.load(f"blk.{i}.{k}.weight") for k in FFN], norm,
                                            files["a"], files["ht2"], first))
         start = time.time()
-        data = {k: gptq.quantize(args.lib, original[k], grams[k == "ffn_down"]) for k in FFN}
+        data = {}
+        for k in FFN:
+            H = grams[k == "ffn_down"]
+            if args.format == "int4":
+                data[k] = gptq.quantize(args.lib, original[k], H)
+            else:
+                data[k] = lowbit.quantize(args.format, original[k], H)
+        del H
         stats["gptq_seconds"] = time.time() - start
         del grams
         torch.cuda.empty_cache()
-        quant = [FakeQ4K(data[k], original.pop(k)) for k in FFN]
+        quant = [FakeQuant(data[k], original.pop(k), args.format) for k in FFN]
         stats["gptq"] = evaluate([q() for q in quant], norm, files["a"], files["ht2"], first)
         best, best_state = stats["gptq"], [q.codes().byte().cpu() for q in quant]
     if args.steps:
@@ -122,10 +147,14 @@ def train_layer(args, i, teacher, base, files, log):
         del opt
     with torch.no_grad():
         final = [q.value(q.codes()) for q in quant]
-        for k, q in zip(FFN, quant):
-            np.save(args.out / f"blk.{i}.{k}.weight.npy", q.export())
         for j, x in batches(files["a"], n, args.batch):
             files["hs2"][j:j + len(x)] = model.ffn(x, norm, *final).half().cpu().numpy()
+        # The final ffn_down file marks a completed layer on resume. Publish it last.
+        for k, q in zip(FFN, quant):
+            path = args.out / f"blk.{i}.{k}.weight.npy"
+            tmp = path.with_suffix(".tmp.npy")
+            np.save(tmp, q.export())
+            tmp.replace(path)
     stats["peak_gib"] = torch.cuda.max_memory_allocated() / 2**30
     print(json.dumps(stats), file=log, flush=True)
     print(json.dumps(stats), flush=True)
@@ -133,8 +162,10 @@ def train_layer(args, i, teacher, base, files, log):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("teacher", "base", "tokens", "lib", "out", "work"):
+    for name in ("teacher", "base", "tokens", "out", "work"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--lib", type=Path, help="libggml-base.so for int4")
+    p.add_argument("--format", choices=["int4", *lowbit.FORMATS], default="int4")
     p.add_argument("--embedding", type=Path, help="Q4_K bytes from qat.embed, default: base GGUF")
     p.add_argument("--sequences", type=int, default=1536)
     p.add_argument("--val", type=int, default=32)
@@ -144,9 +175,15 @@ def main():
     p.add_argument("--train-batch", type=int, default=8)
     p.add_argument("--layers", type=int, default=32)
     args = p.parse_args()
+    if args.format == "int4" and args.lib is None:
+        p.error("--lib is required for int4")
+    if args.batch < 1 or args.steps < 0 or not 1 <= args.layers <= 32:
+        p.error("invalid batch, steps or layer count")
     args.out.mkdir(parents=True, exist_ok=True)
     args.work.mkdir(parents=True, exist_ok=True)
     tokens = np.load(args.tokens)[:args.sequences]
+    if not (0 < args.val < len(tokens) and 0 < args.train_batch <= len(tokens) - args.val):
+        p.error("need training and validation sequences")
     teacher, base = model.Weights(args.teacher), model.Weights(args.base)
     shape = (*tokens.shape, 2560)
 
@@ -154,18 +191,21 @@ def main():
         return np.lib.format.open_memmap(args.work / f"{name}.npy", mode, np.float16, shape)
 
     done = len(list(args.out.glob("blk.*.ffn_down.weight.npy")))
+    marker = args.out / "format.txt"
+    if marker.exists() or done:
+        previous = marker.read_text().strip() if marker.exists() else "int4"
+        if previous != args.format:
+            p.error("cannot resume with a different format")
+    marker.write_text(args.format + "\n")
     if not done:
-        ids = torch.from_numpy(tokens.reshape(-1).astype(np.int64))
-        embed = teacher.load("token_embd.weight", "cpu", torch.float16)
-        array("ht0", "w+")[:] = embed[ids].numpy().reshape(shape)
+        t = teacher.tensors["token_embd.weight"]
+        init_embedding(array("ht0", "w+"), tokens, t.data, t.tensor_type)
         if args.embedding:
-            data = np.load(args.embedding)
-            embed = torch.cat([q4k.decode(*q4k.unpack(data[j:j + 8192])).reshape(-1, 2560).half()
-                               for j in range(0, len(data), 8192)])
+            init_embedding(array("hs0", "w+"), tokens, np.load(args.embedding, mmap_mode="r"),
+                           gguf.GGMLQuantizationType.Q4_K)
         else:
-            embed = base.load("token_embd.weight", "cpu", torch.float16)
-        array("hs0", "w+")[:] = embed[ids].numpy().reshape(shape)
-        del embed
+            t = base.tensors["token_embd.weight"]
+            init_embedding(array("hs0", "w+"), tokens, t.data, t.tensor_type)
     with (args.out / "log.jsonl").open("a") as log:
         for i in range(done, args.layers):
             files = dict(ht=array(f"ht{i}", "r"), hs=array(f"hs{i}", "r"), a=array("a", "w+"),

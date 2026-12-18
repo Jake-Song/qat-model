@@ -158,11 +158,57 @@ inline quant::Matrix upload_q8(DeviceArena& arena, const std::vector<const GgufT
         }
     }
     quant::Matrix m;
+    m.type = quant::Weight::q8;
     m.data = arena.upload(codes.data(), codes.size());
     m.scales = reinterpret_cast<const __half*>(arena.upload(scales.data(), scales.size()));
     m.rows = int(rows);
     m.cols = cols;
     return m;
+}
+
+template <quant::Weight W>
+inline quant::Matrix upload_lowbit(DeviceArena& arena, const uint8_t* src, int rows, int cols) {
+    const int blocks = rows * (cols / 256);
+    auto* dst = arena.alloc<uint8_t>(size_t(blocks) * quant::device_block_bytes<W>());
+    quant::repack<W><<<(8 * blocks + 255) / 256, 256>>>(src, dst, blocks);
+    CUDA(cudaGetLastError());
+    return {dst, nullptr, rows, cols, W};
+}
+
+// Concatenate input projections before repacking, so attention and GDN still use one GEMV.
+inline quant::Matrix upload_matrix(DeviceArena& arena, const std::vector<const GgufTensor*>& parts) {
+    const auto& first = *parts.at(0);
+    int rows = 0;
+    size_t bytes = 0;
+    for (auto* t : parts) {
+        if (t->type != first.type || t->ne[0] != first.ne[0] || t->ne[2] != 1 || t->ne[3] != 1)
+            throw std::runtime_error("incompatible matrix types or shapes");
+        rows += int(t->ne[1]);
+        bytes += t->bytes;
+    }
+    if (first.type == GGML_TYPE_Q8_0)
+        return upload_q8(arena, parts);
+    if (first.type == GGML_TYPE_Q4_K && parts.size() == 1)
+        return upload_q4k(arena, first);
+    const int cols = int(first.ne[0]);
+    if (cols % 256)
+        throw std::runtime_error("expected a 256-aligned matrix");
+    DeviceArena tmp;
+    auto* src = tmp.alloc<uint8_t>(bytes);
+    size_t offset = 0;
+    for (auto* t : parts) {
+        CUDA(cudaMemcpy(src + offset, t->data, t->bytes, cudaMemcpyHostToDevice));
+        offset += t->bytes;
+    }
+    quant::Matrix matrix;
+    switch (first.type) {
+        case GGML_TYPE_Q3_K: matrix = upload_lowbit<quant::Weight::q3k>(arena, src, rows, cols); break;
+        case GGML_TYPE_Q2_K: matrix = upload_lowbit<quant::Weight::q2k>(arena, src, rows, cols); break;
+        case GGML_TYPE_TQ1_0: matrix = upload_lowbit<quant::Weight::tq1>(arena, src, rows, cols); break;
+        default: throw std::runtime_error("unsupported matrix type");
+    }
+    CUDA(cudaDeviceSynchronize());
+    return matrix;
 }
 
 inline std::vector<float> f32_vector(const GgufTensor& t) {

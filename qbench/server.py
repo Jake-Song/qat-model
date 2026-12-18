@@ -88,12 +88,16 @@ def generate(port, ids, length, fixed):
                 prefill_tps=t["prompt_per_second"], decode_tps=t["predicted_per_second"])
 
 
+def choice_letter(text):
+    match = re.match(r"^\(?([A-Z])(?:\b|\))", text.strip())
+    return match[1] if match else None
+
+
 def correct(row, text):
     expected = row["answer"].strip()
     text = text.strip()
     if row["mode"] == "choice":
-        match = re.match(r"^\(?([A-Z])(?:\b|\))", text)
-        return bool(match and match[1] == expected)
+        return choice_letter(text) == expected
     if row["mode"] == "number":
         matches = re.findall(r"[-+]?\d+(?:\.\d+)?", text.replace(",", ""))
         return bool(matches and matches[-1] == expected)

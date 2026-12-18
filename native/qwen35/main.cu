@@ -1,7 +1,8 @@
-// Batch-1 decode of Qwen3.5-4B Q4_K_M GGUFs (Q4_K FFN and embedding, Q8_0 attention and SSM).
+// Batch-1 decode of Qwen3.5-4B GGUFs (Q4_K/Q8_0, Q3_K, Q2_K and TQ1_0).
 // One token per step: prompts are fed through the same step, so there is no prefill path yet.
 //
-//   qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt 2048] [--generate 256] [--eager] [--orin]
+//   qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt 2048] [--generate 256] [--repeats 1] [--eager] [--orin]
+//   qwen35-decode MODEL.gguf --prompts token-ids.txt --generate 8
 //   qwen35-decode MODEL.gguf --kl TEACHER.kld [--chunks N] [--out per-token.f32]
 //
 // TEACHER.kld is llama-perplexity's --kl-divergence-base file. It supplies the token IDs (so no
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <sstream>
 
 using kernels::B;
 using quant::Matrix;
@@ -111,6 +113,38 @@ class Runner {
         quant::gemv<W, K, O, lanes><<<grid, quant::gemv_threads, 0, s>>>(m, up, x, y);
     }
 
+    // Keep the original Q4_K/Q8_0 tuning. Low-bit matrices use a full warp per row.
+    template <Weight Base, int K, Out O, int L>
+    void projection(const Matrix& m, const Matrix& up, const B* in, void* out) {
+        switch (m.type) {
+            case Base: return gemv<Base, K, O, L>(m, up, in, out, stream);
+            case Weight::q3k: return gemv<Weight::q3k, K, O, 32>(m, up, in, out, stream);
+            case Weight::q2k: return gemv<Weight::q2k, K, O, 32>(m, up, in, out, stream);
+            case Weight::tq1: return gemv<Weight::tq1, K, O, 32>(m, up, in, out, stream);
+            default: throw std::runtime_error("unexpected projection type");
+        }
+    }
+
+    void embed() {
+        const Row* row = &input->row;
+        switch (embedding.type) {
+            case Weight::q4k:
+                quant::embed_q4k<<<1, 256, 0, stream>>>(row,
+                    static_cast<const quant::BlockQ4K*>(embedding.data), x, c.hidden);
+                break;
+            case Weight::q3k:
+                quant::embed_lowbit<Weight::q3k, 2560><<<1, 256, 0, stream>>>(row, embedding, x);
+                break;
+            case Weight::q2k:
+                quant::embed_lowbit<Weight::q2k, 2560><<<1, 256, 0, stream>>>(row, embedding, x);
+                break;
+            case Weight::tq1:
+                quant::embed_lowbit<Weight::tq1, 2560><<<1, 256, 0, stream>>>(row, embedding, x);
+                break;
+            default: throw std::runtime_error("unsupported embedding type");
+        }
+    }
+
     float* vector(const GgufFile& file, const std::string& name, float shift = 0.0f) {
         std::vector<float> v = f32_vector(file.at(name));
         for (float& w : v)
@@ -157,7 +191,9 @@ public:
         CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
         // RMSNorm weights in the GGUF already include qwen.c's "1 +"; A_log is stored as -exp(A_log).
-        embedding = upload_q4k(arena, file.at("token_embd.weight"));
+        embedding = upload_matrix(arena, {&file.at("token_embd.weight")});
+        if (embedding.cols != c.hidden)
+            throw std::runtime_error("unexpected embedding width");
         if (orin)
             file.discard_pages();
         final_norm = vector(file, "output_norm.weight", -1.0f);
@@ -169,22 +205,25 @@ public:
             l.full = !c.recurrent[i];
             l.attn_norm = vector(file, p + "attn_norm.weight", -1.0f);
             l.post_norm = vector(file, p + "post_attention_norm.weight", -1.0f);
-            l.gate = upload_q4k(arena, file.at(p + "ffn_gate.weight"));
-            l.up = upload_q4k(arena, file.at(p + "ffn_up.weight"));
-            l.down = upload_q4k(arena, file.at(p + "ffn_down.weight"));
+            l.gate = upload_matrix(arena, {&file.at(p + "ffn_gate.weight")});
+            l.up = upload_matrix(arena, {&file.at(p + "ffn_up.weight")});
+            l.down = upload_matrix(arena, {&file.at(p + "ffn_down.weight")});
+            if (l.gate.type != l.up.type || l.gate.cols != c.hidden || l.gate.rows != c.ffn ||
+                l.up.cols != c.hidden || l.up.rows != c.ffn || l.down.cols != c.ffn || l.down.rows != c.hidden)
+                throw std::runtime_error("unexpected FFN shape or gate/up format mismatch");
             if (l.full) {
-                l.in = upload_q8(arena, {&file.at(p + "attn_q.weight"), &file.at(p + "attn_k.weight"),
+                l.in = upload_matrix(arena, {&file.at(p + "attn_q.weight"), &file.at(p + "attn_k.weight"),
                                          &file.at(p + "attn_v.weight")});
-                l.out = upload_q8(arena, {&file.at(p + "attn_output.weight")});
+                l.out = upload_matrix(arena, {&file.at(p + "attn_output.weight")});
                 l.q_norm = vector(file, p + "attn_q_norm.weight", -1.0f);
                 l.k_norm = vector(file, p + "attn_k_norm.weight", -1.0f);
                 l.cache = arena.alloc<B>(size_t(max_ctx) * 2 * c.kvwidth());
                 if (l.in.rows != 2 * (c.qwidth() + c.kvwidth()))
                     throw std::runtime_error("unexpected attention projection");
             } else {
-                l.in = upload_q8(arena, {&file.at(p + "attn_qkv.weight"), &file.at(p + "attn_gate.weight"),
+                l.in = upload_matrix(arena, {&file.at(p + "attn_qkv.weight"), &file.at(p + "attn_gate.weight"),
                                          &file.at(p + "ssm_beta.weight"), &file.at(p + "ssm_alpha.weight")});
-                l.out = upload_q8(arena, {&file.at(p + "ssm_out.weight")});
+                l.out = upload_matrix(arena, {&file.at(p + "ssm_out.weight")});
                 if (l.in.rows != pitch_gdn)
                     throw std::runtime_error("unexpected GDN projection");
                 std::vector<float> conv = f32_vector(file.at(p + "ssm_conv1d.weight"));
@@ -201,6 +240,8 @@ public:
                 l.state = arena.alloc<float>(size_t(c.value_heads) * c.dv * c.dk);
                 l.history = arena.alloc<B>(size_t(c.conv - 1) * c.channels());
             }
+            if (l.in.cols != c.hidden || l.out.cols != 4096 || l.out.rows != c.hidden)
+                throw std::runtime_error("unexpected mixer shape");
             layers.push_back(l);
             if (orin)
                 file.discard_pages();
@@ -246,6 +287,7 @@ public:
                                       kernels::attention_smem_bytes<256, true>()));
     }
 
+    size_t buffer_bytes() const { return arena.bytes; }
     const Config& config() const { return c; }
     const float* device_logits() const { return logits; }
     cudaStream_t cuda_stream() const { return stream; }
@@ -253,7 +295,7 @@ public:
     void delta(Layer& l) {
         const int pitch = c.channels() + c.vwidth() + 2 * c.value_heads;
         const Segment* segment = &input->segment;
-        gemv<Weight::q8, 2560, Out::bf16, 16>(l.in, {}, normed, proj, stream);
+        projection<Weight::q8, 2560, Out::bf16, 16>(l.in, {}, normed, proj);
         kernels::convolution_k4_vec4<false><<<dim3((c.channels() / 4 + 63) / 64, 1), 64, 0, stream>>>(
             proj, l.conv, l.history, work, segment, c.channels(), pitch);
         kernels::delta_inputs_128<float><<<dim3(1, (c.key_heads + 7) / 8), 256, 0, stream>>>(
@@ -264,13 +306,13 @@ public:
             c.channels());
         kernels::gated_norm_128<<<dim3(1, (c.value_heads + 7) / 8), 256, 0, stream>>>(
             context, proj, l.gated_norm, c.value_heads, pitch, c.channels(), c.eps);
-        gemv<Weight::q8, 4096, Out::bf16, 8>(l.out, {}, context, branch, stream);
+        projection<Weight::q8, 4096, Out::bf16, 8>(l.out, {}, context, branch);
     }
 
     void attention(Layer& l) {
         const int group = c.heads / c.kvh;
         const Row* row = &input->row;
-        gemv<Weight::q8, 2560, Out::bf16, 16>(l.in, {}, normed, proj, stream);
+        projection<Weight::q8, 2560, Out::bf16, 16>(l.in, {}, normed, proj);
         kernels::prepare_attention_256<<<dim3(1, (c.heads + c.kvh + 7) / 8), 256, 0, stream>>>(
             proj, row, pages, l.q_norm, l.k_norm, inv_freq, work, l.cache, c.heads, c.kvh, c.rotary,
             c.eps, page_stride);
@@ -284,15 +326,13 @@ public:
                 work, row, pages, l.cache, partial, stats, c.kvh, page_stride);
         kernels::merge_attention<<<dim3(1, c.heads), c.head_dim, 0, stream>>>(
             partial, stats, proj, row, context, c.kvh, group, splits, attention_span);
-        gemv<Weight::q8, 4096, Out::bf16, 8>(l.out, {}, context, branch, stream);
+        projection<Weight::q8, 4096, Out::bf16, 8>(l.out, {}, context, branch);
     }
 
     // Everything after the input upload: embedding, 32 layers, logits and greedy sampling.
     void enqueue() {
         CUDA(cudaMemcpyAsync(input, host_input, sizeof(StepInput), cudaMemcpyHostToDevice, stream));
-        quant::embed_q4k<<<1, 256, 0, stream>>>(&input->row,
-                                                static_cast<const quant::BlockQ4K*>(embedding.data), x,
-                                                c.hidden);
+        embed();
         kernels::norm<<<1, 256, 0, stream>>>(x, layers[0].attn_norm, normed, c.hidden, c.eps);
         for (int i = 0; i < c.layers; ++i) {
             Layer& l = layers[i];
@@ -301,12 +341,12 @@ public:
             else
                 delta(l);
             kernels::residual_norm<<<1, 256, 0, stream>>>(x, branch, l.post_norm, normed, c.hidden, c.eps);
-            gemv<Weight::q4k, 2560, Out::swiglu, 32>(l.gate, l.up, normed, act, stream);
-            gemv<Weight::q4k, 9216, Out::bf16, 16>(l.down, {}, act, branch, stream);
+            projection<Weight::q4k, 2560, Out::swiglu, 32>(l.gate, l.up, normed, act);
+            projection<Weight::q4k, 9216, Out::bf16, 16>(l.down, {}, act, branch);
             const float* next = i + 1 < c.layers ? layers[i + 1].attn_norm : final_norm;
             kernels::residual_norm<<<1, 256, 0, stream>>>(x, branch, next, normed, c.hidden, c.eps);
         }
-        gemv<Weight::q4k, 2560, Out::f32, 32>(embedding, {}, normed, logits, stream);
+        projection<Weight::q4k, 2560, Out::f32, 32>(embedding, {}, normed, logits);
         const int tiles_n = (c.vocab + kernels::sample_tile - 1) / kernels::sample_tile;
         kernels::sample_tiles<true, float><<<dim3(tiles_n, 1), 256, 0, stream>>>(logits, samples, winners, c.vocab);
         kernels::sample_final<<<1, 256, 0, stream>>>(winners, sampled, tiles_n);
@@ -318,6 +358,8 @@ public:
     // the device, so one graph serves every step). The step waits for the GPU, since the next
     // call rewrites the pinned input that the step's first copy reads.
     int step(int token, int pos) {
+        if (token < 0 || token >= c.vocab)
+            throw std::runtime_error("token outside vocabulary");
         if (pos >= max_ctx)
             throw std::runtime_error("context full");
         *host_input = {{token, 0, pos}, {0, 1, 0, pos}};
@@ -364,6 +406,8 @@ struct Teacher {
         ctx = head[0];
         vocab = head[1];
         chunks = head[2];
+        if (ctx < 3 || vocab <= 0 || chunks <= 0)
+            throw std::runtime_error("invalid teacher dimensions");
         tokens.resize(size_t(ctx) * chunks);
         if (!in.read(reinterpret_cast<char*>(tokens.data()), tokens.size() * 4))
             throw std::runtime_error("truncated token IDs");
@@ -375,8 +419,43 @@ double percentile(std::vector<float> v, double q) {
     return v[std::min(v.size() - 1, size_t(q * (v.size() - 1) + 0.5))];
 }
 
-int bench(Runner& runner, const Teacher& teacher, int prompt, int generate) {
-    if (prompt + generate > int(teacher.tokens.size()))
+// One independent request per line. Position zero resets convolution and recurrent state.
+// Return all N greedy IDs including the first prediction from the last prompt position.
+int prompts(const std::string& model, const std::string& path, int generate, bool graphs, bool orin) {
+    std::ifstream in(path);
+    std::vector<std::vector<int>> requests;
+    std::string line;
+    int longest = 0;
+    while (std::getline(in, line)) {
+        auto& ids = requests.emplace_back();
+        std::istringstream row(line);
+        for (int t; row >> t;)
+            ids.push_back(t);
+        if (ids.empty() || !row.eof())
+            throw std::runtime_error("expected one space-separated token sequence per line");
+        longest = std::max(longest, int(ids.size()));
+    }
+    if (requests.empty())
+        throw std::runtime_error("missing prompts");
+    constexpr int unit = attention_stage * attention_span;
+    Runner runner(model, (longest + generate + unit - 1) / unit * unit, graphs, orin);
+    for (const auto& ids : requests) {
+        int pos = 0, next = 0;
+        for (int id : ids)
+            next = runner.step(id, pos++);
+        std::printf("[%d", next);
+        for (int j = 1; j < generate; ++j) {
+            next = runner.step(next, pos++);
+            std::printf(",%d", next);
+        }
+        std::puts("]");
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+void bench(Runner& runner, const Teacher& teacher, int prompt, int generate) {
+    if (prompt > int(teacher.tokens.size()))
         throw std::runtime_error("not enough tokens in the teacher file");
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
@@ -410,19 +489,22 @@ int bench(Runner& runner, const Teacher& teacher, int prompt, int generate) {
     const double wall_ms = std::chrono::duration<double, std::milli>(clock::now() - wall0).count();
     float event_ms = 0;
     CUDA(cudaEventElapsedTime(&event_ms, begin, end));
+    CUDA(cudaEventDestroy(begin));
+    CUDA(cudaEventDestroy(end));
     const double total = std::accumulate(ms.begin(), ms.end(), 0.0);
     std::vector<double> sorted = ms;
     std::sort(sorted.begin(), sorted.end());
     std::printf("{\"prompt_tokens\": %d, \"prompt_seconds\": %.3f, \"generated\": %d, "
                 "\"decode_mean_ms\": %.4f, \"decode_p50_ms\": %.4f, \"decode_tok_s\": %.2f, "
                 "\"gpu_clock_ms_per_token\": %.4f, \"host_clock_ms_per_token\": %.4f, "
-                "\"first_tokens\": [",
+                "\"device_buffer_bytes\": %zu, \"decode_p99_ms\": %.4f, \"first_tokens\":[",
                 prompt, prompt_s, generate, total / generate, sorted[generate / 2],
-                1000.0 * generate / total, event_ms / generate, wall_ms / generate);
+                1000.0 * generate / total, event_ms / generate, wall_ms / generate,
+                runner.buffer_bytes(), sorted[size_t(.99 * (generate - 1) + .5)]);
     for (int i = 0; i < std::min(generate, 16); ++i)
         std::printf("%s%d", i ? ", " : "", out[i]);
     std::printf("]}\n");
-    return 0;
+    std::fflush(stdout);
 }
 
 int compare(Runner& runner, const Teacher& teacher, int chunks, const std::string& out_path) {
@@ -484,7 +566,7 @@ int main(int argc, char** argv) {
         if (argc < 4)
             throw std::invalid_argument("usage");
         const std::string model = argv[1], mode = argv[2], teacher_path = argv[3];
-        int prompt = 2048, generate = 256, chunks = 0, ctx = 0;
+        int prompt = 2048, generate = 256, chunks = 0, ctx = 0, repeats = 1;
         bool graphs = true, force_orin = false;
         std::string out;
         for (int i = 4; i < argc; ++i) {
@@ -498,6 +580,8 @@ int main(int argc, char** argv) {
                 prompt = std::stoi(value());
             else if (a == "--generate")
                 generate = std::stoi(value());
+            else if (a == "--repeats")
+                repeats = std::stoi(value());
             else if (a == "--chunks")
                 chunks = std::stoi(value());
             else if (a == "--out")
@@ -509,6 +593,10 @@ int main(int argc, char** argv) {
             else
                 throw std::invalid_argument("unknown option " + a);
         }
+        if (generate <= 0 || prompt <= 0 || chunks < 0 || repeats <= 0)
+            throw std::invalid_argument("invalid token or chunk count");
+        if (mode == "--prompts")
+            return prompts(model, teacher_path, generate, graphs, force_orin);
         Teacher teacher(teacher_path);
         if (mode == "--bench")
             ctx = prompt + generate;
@@ -518,11 +606,15 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage");
         const int unit = attention_stage * attention_span;
         Runner runner(model, (ctx + unit - 1) / unit * unit, graphs, force_orin);
-        return mode == "--bench" ? bench(runner, teacher, prompt, generate)
-                                 : compare(runner, teacher, chunks, out);
+        if (mode == "--kl")
+            return compare(runner, teacher, chunks, out);
+        for (int i = 0; i < repeats; ++i)
+            bench(runner, teacher, prompt, generate);
+        return 0;
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "%s\nusage: qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt N] "
-                             "[--generate N] [--eager] [--orin]\n"
+                             "[--generate N] [--repeats N] [--eager] [--orin]\n"
+                             "       qwen35-decode MODEL.gguf --prompts token-ids.txt [--generate N]\n"
                              "       qwen35-decode MODEL.gguf --kl TEACHER.kld [--chunks N] [--out FILE] [--orin]\n",
                      e.what());
         return 2;
