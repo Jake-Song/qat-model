@@ -6,10 +6,13 @@ backend=${1:-cpu}
 case "$backend" in
     cpu) cuda=OFF ;;
     a100) cuda=ON ;;
-    *) echo 'Usage: scripts/build.sh cpu|a100' >&2; exit 2 ;;
+    local) cuda=ON ;; # any other NVIDIA GPU: set CUDA_ARCH, e.g. 75 for Turing
+    *) echo 'Usage: scripts/build.sh cpu|a100|local' >&2; exit 2 ;;
 esac
+arch=80
+if [[ "$backend" == local ]]; then arch=${CUDA_ARCH:?Set CUDA_ARCH, e.g. 75}; fi
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_CUDA="$cuda" -DCMAKE_CUDA_ARCHITECTURES=80 -DGGML_CCACHE=OFF \
+    -DGGML_CUDA="$cuda" -DCMAKE_CUDA_ARCHITECTURES="$arch" -DGGML_CCACHE=OFF \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF \
     -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DBUILD_SHARED_LIBS=ON
 cmake --build "$build" -j "${JOBS:-4}" --target llama-quantize llama-perplexity llama-server

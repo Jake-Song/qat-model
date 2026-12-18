@@ -1,4 +1,4 @@
-"""Measure a controlled Q8_0 baseline on one A100, or run a CPU smoke test."""
+"""Measure Qwen3.5-4B quantizations on one A100 or a local GPU, or run a CPU smoke test."""
 import argparse
 from contextlib import contextmanager
 import json
@@ -28,6 +28,12 @@ def parse_args():
                         default=[], help="generate and evaluate Q8_0 candidates using R0 and R2")
     parser.add_argument("--steps", type=int, choices=(16, 64, 256), default=16,
                         help="grid resolution for the mse method")
+    parser.add_argument("--extra", nargs="+", default=[], metavar="ID=PATH",
+                        help="GGUFs of any precision, e.g. Q4=model-Q4_K_M.gguf")
+    parser.add_argument("--local", action="store_true",
+                        help="screen on any NVIDIA GPU, R1/R3 optional, not an A100 result")
+    parser.add_argument("--r0-gpu-layers", type=int,
+                        help="with --local, offload only part of R0 when it exceeds VRAM")
     parser.add_argument("--smoke", action="store_true", help="CPU fixture only, not an A100 result")
     parser.add_argument("--keep-kld", action="store_true")
     parser.add_argument("--reuse-conversions", type=Path,
@@ -47,7 +53,13 @@ def parse_args():
     args = parser.parse_args()
     if len(set(args.methods)) != len(args.methods):
         parser.error("each method can be selected only once")
-    if not args.smoke and (not args.official or not args.unsloth):
+    args.extra = dict(item.partition("=")[::2] for item in args.extra)
+    fixed = {"R0", "R1", "R2", "R3", "C", "reference", "fp16", "mse"}
+    if any(not re.fullmatch(r"[\w.-]+", k) or k in fixed or not v for k, v in args.extra.items()):
+        parser.error("--extra needs new names as ID=PATH")
+    if args.local and args.smoke or args.r0_gpu_layers is not None and not args.local:
+        parser.error("--r0-gpu-layers requires --local, which excludes --smoke")
+    if not (args.smoke or args.local) and (not args.official or not args.unsloth):
         parser.error("A100 baseline requires --official R1 and --unsloth R3")
     if min(args.threads, args.probe, args.warmups, args.chunks, args.prompt, args.ctx) < 1:
         parser.error("sizes, threads and warmups must be positive")
@@ -83,10 +95,10 @@ def hardware(args):
         "--query-gpu=uuid,name,memory.total,driver_version", "--format=csv,noheader,nounits"],
         text=True).strip()
     uuid, name, mem, driver = result.split(", ")
-    if "A100" not in name or int(mem) < 79000:
+    if not args.local and ("A100" not in name or int(mem) < 79000):
         raise ValueError(f"Expected an A100 80GB, found {result}")
     os.environ["CUDA_VISIBLE_DEVICES"] = uuid
-    return dict(profile="A100 baseline", uuid=uuid, name=name, memory_mib=int(mem), driver=driver)
+    return dict(profile=f"Local screen on {name}" if args.local else "A100 baseline", uuid=uuid, name=name, memory_mib=int(mem), driver=driver)
 
 
 @contextmanager
@@ -107,6 +119,10 @@ def check_offload(path):
     pairs = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", path.read_text())
     if not pairs or any(a != b or int(a) == 0 for a, b in pairs):
         raise ValueError(f"Full GPU offload unverified, see {path}")
+
+
+def mean_bits(info):
+    return 8 * info["tensor_bytes"] / sum(math.prod(t["shape"]) for t in info["tensors"].values())
 
 
 def run_cmd(cmd, log, gpu=False):
@@ -130,6 +146,14 @@ def report(out, run):
         rows.append(f"|{key}|{q['ppl']:.5f}|{q['mean_kld']:.6g}|{q['p999_kld']:.6g}|"
                     f"{q['top1_pct']:.3f}|{s['prefill_tps']['mean']:.2f}|{s['decode_tps']['mean']:.2f}|"
                     f"{s['e2e_output_tps']['mean']:.2f}|{s['repeat_recommended']}|")
+    if run["config"].get("r0_gpu_layers") is not None:
+        rows += ["", f"R0 runs with {run['config']['r0_gpu_layers']} GPU layers, so its speed is not comparable."]
+    rows += ["", "|ID|Tensor GB|Mean bits|MSE, all weights|Peak device MiB|TTFT p50 (ms)|",
+             "|---|---:|---:|---:|---:|---:|"]
+    for key, model in run["models"].items():
+        mse = f"{model['weights']['aligned']['mse']:.6g}" if "weights" in model else "—"
+        rows.append(f"|{key}|{model['tensor_bytes']/1e9:.3f}|{model['mean_bits']:.2f}|{mse}|"
+                    f"{model.get('peak_device_mib', '—')}|{model['speed']['first_content_ms']['p50']:.1f}|")
     rows += ["", "|ID|Task|Correct|Total|Accuracy|", "|---|---|---:|---:|---:|"]
     for key, model in run["models"].items():
         for task, v in model["tasks"].items():
@@ -137,7 +161,7 @@ def report(out, run):
     rows += ["", "|ID|Q8 MSE|Q8 NRMSE|Scale match vs R2|Code match vs R2|",
              "|---|---:|---:|---:|---:|"]
     for key, model in run["models"].items():
-        if "weights" in model:
+        if "weights" in model and model["weights"]["q8"]:
             q8 = model["weights"]["q8"]
             match = model.get("vs_R2")
             values = f"{match['scale_match']:.6%}|{match['code_match']:.6%}" if match else "—|—"
@@ -179,6 +203,7 @@ def measure(args, run):
     for tag, p in [("R1", args.official), ("R3", args.unsloth), ("C", args.candidate)]:
         if p:
             paths[tag] = p
+    paths.update({tag: Path(p) for tag, p in args.extra.items()})
     for tag, path in paths.items():
         if tag != "R2" and not path.is_file():
             raise FileNotFoundError(path)
@@ -237,7 +262,7 @@ def measure(args, run):
         if (any(prior[k] != run[k] for k in ("revision", "diff", "device", "binaries",
                                              "corpus_sha256", "tasks_sha256")) or
                 any(prior["config"].get(k) != v for k, v in config.items()
-                    if k not in ("out", "reuse_teacher", "keep_kld")) or
+                    if k not in ("out", "reuse_teacher", "keep_kld", "extra")) or
                 json.loads((previous / "R0/gguf.json").read_text())["files"] != meta["files"]):
             raise ValueError("Incompatible teacher run")
         ids = metrics.read_ids(previous / "teacher.kld", args.ctx, args.chunks, meta["vocab"])
@@ -263,12 +288,15 @@ def measure(args, run):
         write(folder / "gguf.json", info)
         weights.check_compatible(meta, info)
         result = {"template_match": info["template"] == meta["template"],
-                  "tensor_bytes": info["tensor_bytes"]}
+                  "tensor_bytes": info["tensor_bytes"], "mean_bits": mean_bits(info)}
         if tag != "R0":
-            if "Q8_0" not in info["types"]:
+            extra = tag in args.extra
+            if not extra and "Q8_0" not in info["types"]:
                 raise ValueError(f"{tag} has no Q8_0 weights")
             stats = weights.weight_errors(ref, tensors, args.threads)
-            if not stats["q8"]:
+            if extra and (stats["missing"] or stats["extra"]):
+                raise ValueError(f"{tag} tensor inventory differs from R0")
+            if not extra and not stats["q8"]:
                 raise ValueError(f"{tag} has no aligned Q8_0 weights")
             write(folder / "weights.json", stats)
             result["weights"] = {k: v for k, v in stats.items() if k != "by_tensor"}
@@ -277,7 +305,7 @@ def measure(args, run):
                 r2_hash = info["files"][0]["sha256"]
                 if stats["missing"] or stats["extra"]:
                     raise ValueError("R2 tensor inventory differs from R0")
-            else:
+            elif not extra:
                 result["vs_R2"] = weights.bit_match(local, tensors)
                 if (tag == "C" or tag in args.methods) and (
                         result["vs_R2"]["different_type_or_missing"] or stats["missing"] or stats["extra"]):
@@ -288,7 +316,9 @@ def measure(args, run):
                     v = run["conversions"][tag]
                     if not math.isclose(v["candidate_mse"], stats["q8"]["mse"], rel_tol=1e-8):
                         raise ValueError("Native MSE disagrees with independent GGUF decoding")
-        ngl = "0" if args.smoke else "999"
+        partial = tag == "R0" and args.r0_gpu_layers is not None
+        ngl = "0" if args.smoke else str(args.r0_gpu_layers) if partial else "999"
+        full = not args.smoke and not partial
         common = ["-m", path, "-ngl", ngl, "-t", str(args.threads), "-fa", "on", "-fit", "off", "-lv", "4",
                   "-ctk", "f16", "-ctv", "f16"]
         ppl = [args.bin / "llama-perplexity", *common, "-c", str(args.ctx), "-b", str(args.ctx),
@@ -297,7 +327,7 @@ def measure(args, run):
         commands = {}
         if tag == "R0":
             commands["teacher"] = ppl
-            text = run_cmd(ppl, folder / "teacher.log", not args.smoke)
+            text = run_cmd(ppl, folder / "teacher.log", full)
             raw = re.search(r"Final estimate: PPL = (\S+)", text)
             if not raw or not math.isfinite(float(raw[1])):
                 raise ValueError("Missing teacher PPL, check corpus length")
@@ -308,12 +338,12 @@ def measure(args, run):
             run["scored_tokens"] = args.chunks * (args.ctx // 2 - 1)
         print(f"{tag}: perplexity, KL and layer probe", flush=True)
         commands["quality"] = ppl + ["--kl-divergence"]
-        result["quality"] = metrics.parse_kl(run_cmd(commands["quality"], folder / "kl.log", not args.smoke))
+        result["quality"] = metrics.parse_kl(run_cmd(commands["quality"], folder / "kl.log", full))
         layers = folder / "layers"
         layers.mkdir()
         commands["probe"] = [args.bin / "qat-probe", path, cache, layers, str(args.probe),
                              ngl, str(args.threads)]
-        run_cmd(commands["probe"], folder / "probe.log", not args.smoke)
+        run_cmd(commands["probe"], folder / "probe.log", full)
         result["layers"] = metrics.layer_stats(out / "R0/layers", layers, args.probe,
                                                 meta["layers"], meta["width"])
         print(f"{tag}: fixed-length generation and task scoring", flush=True)
@@ -323,8 +353,9 @@ def measure(args, run):
         with memory_samples(args, vram), server.server(commands["server"], log) as port:
             write(folder / "commands.json", commands)
             result.update(server.evaluate(port, prompt, args, tasks, reference_ids, folder))
-        if not args.smoke:
+        if full:
             check_offload(log)
+        if not args.smoke:
             result["peak_device_mib"] = max(map(int, vram.read_text().split()))
         with (folder / "answers.jsonl").open() as f:
             current = [{k: row[k] for k in ("id", "task", "correct")} for row in map(json.loads, f)]
@@ -339,7 +370,7 @@ def measure(args, run):
     write(out / "task-token-ids.json", reference_ids)
     if not args.keep_kld:
         cache.unlink()
-    run["status"] = "smoke_complete" if args.smoke else "baseline_measured"
+    run["status"] = "smoke_complete" if args.smoke else "local_measured" if args.local else "baseline_measured"
 
 
 def main():

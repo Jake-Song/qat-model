@@ -23,7 +23,7 @@ def evaluate(run):
     rng = np.random.default_rng(42)
     result = {}
     for key, model in models.items():
-        if key in ("R0", "R2"):
+        if key in ("R0", "R2") or key in run["config"].get("extra", {}):
             continue
         changes = {}
         for metric in ("mean_kld", "p999_kld", "ppl"):
@@ -51,6 +51,6 @@ def evaluate(run):
 
 if __name__ == "__main__":
     run = json.loads(Path(sys.argv[1]).read_text())
-    if run["status"] != "baseline_measured":
+    if run["status"] not in ("baseline_measured", "local_measured"):
         raise ValueError("Expected a complete baseline run")
     print(json.dumps(evaluate(run), indent=2, allow_nan=False))

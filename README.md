@@ -2,7 +2,7 @@
 
 [실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [양자화 기법과 지표](docs/quantization-guide.md) · [C++ 변환기](native/quantize/) · [CPU 검증 결과](docs/scale-smoke.md) · [실행 도구](qbench/__main__.py)
 
-Qwen3.5-4B의 A100 측정은 아직 하지 않았다. 1~3순위인 기준선 측정, FP16 스케일을 이용한 재반올림, 블록별 MSE 스케일 탐색을 구현했다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·직접 변환한 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
+**[int4 QAT 모델](docs/qat.md)은 공식 Q4_K_M과 같은 크기에서 KL이 23~56% 낮다.** 로컬 GPU에서 측정했으며, Qwen3.5-4B의 A100 측정은 아직 하지 않았다. 1~3순위인 기준선 측정, FP16 스케일을 이용한 재반올림, 블록별 MSE 스케일 탐색을 구현했다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·직접 변환한 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
 
 ## 준비
 
@@ -79,6 +79,19 @@ python -m qbench.gates runs/a100-dev-001/manifest.json > runs/a100-dev-001/gates
 - `--ctx 2048 --chunks 4`는 첫 8,192개 토큰을 사용한다. llama-perplexity는 각 블록 후반의 1,023개 위치에서 다음 토큰을 평가하므로 실제 채점량은 4,092개다. 실제 채점량과 전체 입력량을 구분한다. 텍스트는 최소 max(2, chunks) × ctx 토큰 이상이어야 한다. 처음 `--probe 128`개 토큰으로 누적 레이어 오차를 측정한다.
 - 기준 로그를 저장하는 동안 어휘 248,320 기준 채점 토큰당 약 497 KB가 필요하다. 기본 설정에서 약 2 GB, 100만 채점 토큰에서 약 497 GB가 필요하다. 기본적으로 완료 후 임시 기준 로그만 지운다. 보존하려면 `--keep-kld`를 준다. 큰 평가는 입력을 나누고 채점 토큰 수를 기준으로 NLL을 합산한다. 조각별 p99.9를 평균해서 전체 p99.9로 사용하지 않는다.
 - A100 80GB 장치, 고정 소스 커밋, 전체 레이어 GPU offload, 모델 구조, tokenizer 메타데이터, 실제 과제 토큰, 요청별 캐시·출력 길이를 확인한다. KV는 FP16, Flash Attention은 on을 요청한다. CUDA Graph 적용과 실제 커널 선택은 별도 프로파일 검증이 필요하다.
+
+## 로컬 GPU에서 측정
+
+`--local`은 A100이 아닌 NVIDIA GPU를 허용하고 R1/R3을 선택 사항으로 바꾼다. BF16이 VRAM보다 크면 `--r0-gpu-layers`로 일부 층만 올린다. 이때 R0의 속도는 비교하지 않는다. `--extra`에는 Q4_K_M처럼 형식이 다른 GGUF도 넣을 수 있다.
+
+```bash
+CUDA_ARCH=75 BUILD="$PWD/build/local" scripts/build.sh local
+python -m qbench --local --r0-gpu-layers 18 --bin build/local/bin --bf16 data/R0-BF16.gguf \
+    --extra G4=data/Q4_K_M.gguf --threads 8 --ctx 1024 --chunks 32 \
+    --corpus data/dev.txt --tasks data/dev.jsonl --out runs/local-001
+```
+
+RTX 2080 SUPER에서 Q8_0의 평균 KL은 기본 0.00329, `fp16` 0.00346, `mse` 0.00340이었다. 가중치 오차를 줄인 두 방식 모두 KL 기준(기본 대비 +2% 이내)을 통과하지 못했다.
 
 ## 태스크 입력
 

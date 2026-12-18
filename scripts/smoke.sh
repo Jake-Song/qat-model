@@ -19,11 +19,12 @@ esac
 if [[ ${#extra[@]} -gt 0 ]]; then
     "$bin/llama-quantize" "$out/ref.gguf" "$out/control.gguf" Q8_0 >"$out/q8.log" 2>&1
 fi
+"$bin/llama-quantize" "$out/ref.gguf" "$out/q4.gguf" Q4_0 >"$out/q4.log" 2>&1
 for i in {1..25}; do
     echo 'Once upon a time, Lily saw two small birds in the garden. One bird was blue. The other bird was red.'
 done > "$out/text.txt"
 python -m qbench --smoke --bin "$bin" --out "$out/run" --bf16 "$out/ref.gguf" \
-    "${extra[@]}" --methods reference fp16 mse --steps 16 \
+    "${extra[@]}" --methods reference fp16 mse --steps 16 --extra Q4="$out/q4.gguf" \
     --corpus "$out/text.txt" --tasks examples/smoke.jsonl --ctx 128 --chunks 2 \
     --probe 64 --prompt 64 --generate 16 --server-ctx 128 --warmups 1 --repeats 3
 python tests/check_smoke.py "$out/run" "${3:-dense}"

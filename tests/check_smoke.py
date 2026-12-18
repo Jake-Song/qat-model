@@ -23,6 +23,10 @@ if run["config"].get("methods"):
             assert candidate["quality"] == local["quality"]
         else:
             assert run["conversions"][method]["improved_blocks"] > 0
+low = run["models"]["Q4"]
+assert low["mean_bits"] < local["mean_bits"] < ref["mean_bits"]
+assert low["weights"]["aligned"]["mse"] > local["weights"]["aligned"]["mse"]
+assert "vs_R2" not in low
 for name, model in run["models"].items():
     assert model["tasks"]["fixture"]["count"] == 3
     assert len((root / name / "samples.jsonl").read_text().splitlines()) == run["config"]["repeats"]
