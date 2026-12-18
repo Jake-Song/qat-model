@@ -32,3 +32,15 @@ if [[ "$backend" == a100 ]]; then
         -L"$bin" -Wl,-rpath,'$ORIGIN' -L"$cuda_root/lib64" \
         -lllama -lggml -lggml-base -lcudart -ldl -o "$bin/qat-profile"
 fi
+if [[ "$cuda" == ON ]]; then
+    # Batch-1 decode profile of llama.cpp and a CUPTI kernel recorder for any CUDA program
+    # (Nsight Systems on WSL2 records no kernels). Both write kernels to $QAT_KERNELS.
+    cuda_root=${CUDA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")}
+    "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -I"$src/include" -I"$src/ggml/include" \
+        -I"$cuda_root/include" "$(dirname "$0")/../native/decode_profile.cpp" \
+        -L"$bin" -Wl,-rpath,'$ORIGIN' -L"$cuda_root/lib64" \
+        -lllama -lggml -lggml-base -lcudart -lcupti -ldl -o "$bin/qat-decode-profile"
+    "${CXX:-c++}" -std=c++17 -O2 -shared -fPIC -I"$cuda_root/include" \
+        "$(dirname "$0")/../native/cupti_trace.cpp" -L"$cuda_root/lib64" -lcupti \
+        -o "$bin/libqat-cupti.so"
+fi

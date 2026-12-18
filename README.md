@@ -1,6 +1,6 @@
 # Qwen3.5-4B Q8_0 평가
 
-[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [양자화 기법과 지표](docs/quantization-guide.md) · [C++ 변환기](native/quantize/) · [CPU 검증 결과](docs/scale-smoke.md) · [실행 도구](qbench/__main__.py)
+[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [양자화 기법과 지표](docs/quantization-guide.md) · [C++ 변환기](native/quantize/) · [네이티브 decode 실행기](docs/native-decode.md) · [CPU 검증 결과](docs/scale-smoke.md) · [실행 도구](qbench/__main__.py)
 
 **[int4 QAT 모델](docs/qat.md)은 공식 Q4_K_M과 같은 크기에서 KL이 23~56% 낮다.** 로컬 GPU에서 측정했으며, Qwen3.5-4B의 A100 측정은 아직 하지 않았다. 1~3순위인 기준선 측정, FP16 스케일을 이용한 재반올림, 블록별 MSE 스케일 탐색을 구현했다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·직접 변환한 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
 
