@@ -1,16 +1,18 @@
 // Batch-1 decode of Qwen3.5-4B Q4_K_M GGUFs (Q4_K FFN and embedding, Q8_0 attention and SSM).
 // One token per step: prompts are fed through the same step, so there is no prefill path yet.
 //
-//   qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt 2048] [--generate 256] [--eager]
+//   qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt 2048] [--generate 256] [--eager] [--orin]
 //   qwen35-decode MODEL.gguf --kl TEACHER.kld [--chunks N] [--out per-token.f32]
 //
 // TEACHER.kld is llama-perplexity's --kl-divergence-base file. It supplies the token IDs (so no
 // tokenizer is needed) and, for --kl, the BF16 model's log-probabilities to compare against.
 #include "gguf_model.hpp"
+#include <cuda_profiler_api.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -56,22 +58,21 @@ constexpr int attention_span = 3;
 
 // Persistent blocks: as many as fit on the GPU at once, each quantizing x once and then striding
 // over its rows; on Turing this beat one block per row group for every matrix here.
-template <Weight W, int K, Out O, int L>
-void gemv(const Matrix& m, const Matrix& up, const B* x, void* y, cudaStream_t s) {
+template <Weight W, int K, Out O, int L, int Threads = quant::gemv_threads>
+void resident_gemv(const Matrix& m, const Matrix& up, const B* x, void* y, cudaStream_t s) {
     static const int resident = [] {
         int sms = 0, per_sm = 0;
         CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-        CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, quant::gemv<W, K, O, L>,
-                                                           quant::gemv_threads, 0));
+        CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, quant::gemv<W, K, O, L, false, Threads>,
+                                                           Threads, 0));
         return sms * per_sm;
     }();
-    const int rows_per_block = quant::gemv_threads / L;
+    const int rows_per_block = Threads / L;
     const int grid = std::min((m.rows + rows_per_block - 1) / rows_per_block, resident);
-    quant::gemv<W, K, O, L><<<grid, quant::gemv_threads, 0, s>>>(m, up, x, y);
+    quant::gemv<W, K, O, L, false, Threads><<<grid, Threads, 0, s>>>(m, up, x, y);
 }
 
 class Runner {
-    GgufFile file;
     DeviceArena arena;
     Config c{};
     std::vector<Layer> layers;
@@ -86,12 +87,31 @@ class Runner {
     Sample* samples;
     kernels::Winner* winners;
     int max_ctx, splits, page_stride;
-    bool tensor_cores;
+    bool tensor_cores, l4, orin;
+    int sms;
     cudaStream_t stream;
     cudaGraphExec_t graph = nullptr;
     bool use_graph;
 
-    float* vector(const std::string& name, float shift = 0.0f) {
+    // L4 reaches streaming bandwidth with one warp per row and a small persistent grid.
+    // The longer FFN down projection benefits from two blocks per SM. For the much larger
+    // vocabulary projection, give each row group its own block instead.
+    template <Weight W, int K, Out O, int DefaultLanes>
+    void gemv(const Matrix& m, const Matrix& up, const B* x, void* y, cudaStream_t s) {
+        // Orin has a small SM count and shares DRAM with the CPU. Use a resident grid,
+        // one warp per output and four warps for K=2560. Keep eight warps for longer
+        // inputs to limit the number of BF16 vectors each thread needs to quantize.
+        if (orin)
+            return resident_gemv<W, K, O, 32, K == 2560 ? 128 : 256>(m, up, x, y, s);
+        if (!l4)
+            return resident_gemv<W, K, O, DefaultLanes>(m, up, x, y, s);
+        constexpr int lanes = 32, rows = quant::gemv_threads / lanes;
+        const int full = (m.rows + rows - 1) / rows;
+        const int grid = O == Out::f32 ? full : std::min(full, sms * (K == 9216 ? 2 : 1));
+        quant::gemv<W, K, O, lanes><<<grid, quant::gemv_threads, 0, s>>>(m, up, x, y);
+    }
+
+    float* vector(const GgufFile& file, const std::string& name, float shift = 0.0f) {
         std::vector<float> v = f32_vector(file.at(name));
         for (float& w : v)
             w += shift;
@@ -99,8 +119,9 @@ class Runner {
     }
 
 public:
-    Runner(const std::string& path, int max_ctx, bool use_graph)
-        : file(path), max_ctx(max_ctx), use_graph(use_graph) {
+    Runner(const std::string& path, int max_ctx, bool use_graph, bool force_orin)
+        : max_ctx(max_ctx), use_graph(use_graph) {
+        GgufFile file(path);
         if (file.str("general.architecture") != "qwen35")
             throw std::runtime_error("expected a qwen35 GGUF");
         c.hidden = file.u32("qwen35.embedding_length");
@@ -130,19 +151,24 @@ public:
         cudaDeviceProp prop{};
         CUDA(cudaGetDeviceProperties(&prop, 0));
         tensor_cores = prop.major >= 8;
+        l4 = std::strcmp(prop.name, "NVIDIA L4") == 0;
+        sms = prop.multiProcessorCount;
+        orin = force_orin || (prop.major == 8 && prop.minor == 7);
         CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
         // RMSNorm weights in the GGUF already include qwen.c's "1 +"; A_log is stored as -exp(A_log).
         embedding = upload_q4k(arena, file.at("token_embd.weight"));
-        final_norm = vector("output_norm.weight", -1.0f);
+        if (orin)
+            file.discard_pages();
+        final_norm = vector(file, "output_norm.weight", -1.0f);
         const int pitch_gdn = c.channels() + c.vwidth() + 2 * c.value_heads;
         page_stride = max_ctx / page_size;
         for (int i = 0; i < c.layers; ++i) {
             const std::string p = "blk." + std::to_string(i) + ".";
             Layer l;
             l.full = !c.recurrent[i];
-            l.attn_norm = vector(p + "attn_norm.weight", -1.0f);
-            l.post_norm = vector(p + "post_attention_norm.weight", -1.0f);
+            l.attn_norm = vector(file, p + "attn_norm.weight", -1.0f);
+            l.post_norm = vector(file, p + "post_attention_norm.weight", -1.0f);
             l.gate = upload_q4k(arena, file.at(p + "ffn_gate.weight"));
             l.up = upload_q4k(arena, file.at(p + "ffn_up.weight"));
             l.down = upload_q4k(arena, file.at(p + "ffn_down.weight"));
@@ -150,8 +176,8 @@ public:
                 l.in = upload_q8(arena, {&file.at(p + "attn_q.weight"), &file.at(p + "attn_k.weight"),
                                          &file.at(p + "attn_v.weight")});
                 l.out = upload_q8(arena, {&file.at(p + "attn_output.weight")});
-                l.q_norm = vector(p + "attn_q_norm.weight", -1.0f);
-                l.k_norm = vector(p + "attn_k_norm.weight", -1.0f);
+                l.q_norm = vector(file, p + "attn_q_norm.weight", -1.0f);
+                l.k_norm = vector(file, p + "attn_k_norm.weight", -1.0f);
                 l.cache = arena.alloc<B>(size_t(max_ctx) * 2 * c.kvwidth());
                 if (l.in.rows != 2 * (c.qwidth() + c.kvwidth()))
                     throw std::runtime_error("unexpected attention projection");
@@ -170,12 +196,14 @@ public:
                 for (float& v : a)
                     v = std::log(-v);
                 l.alog = arena.upload(a.data(), a.size());
-                l.bias = vector(p + "ssm_dt.bias");
-                l.gated_norm = vector(p + "ssm_norm.weight");
+                l.bias = vector(file, p + "ssm_dt.bias");
+                l.gated_norm = vector(file, p + "ssm_norm.weight");
                 l.state = arena.alloc<float>(size_t(c.value_heads) * c.dv * c.dk);
                 l.history = arena.alloc<B>(size_t(c.conv - 1) * c.channels());
             }
             layers.push_back(l);
+            if (orin)
+                file.discard_pages();
         }
 
         std::vector<float> freq(c.rotary / 2);
@@ -209,6 +237,9 @@ public:
         input = arena.alloc<StepInput>(1);
         CUDA(cudaMallocHost(&host_input, sizeof(StepInput)));
         CUDA(cudaMallocHost(&host_sampled, sizeof(int)));
+        if (orin)
+            std::fprintf(stderr, "Orin GEMV, %d SMs, context %d, device buffers %.1f MiB\n",
+                         sms, max_ctx, arena.bytes / 1048576.);
         if (tensor_cores)
             CUDA(cudaFuncSetAttribute(kernels::attention<256, true>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -358,12 +389,20 @@ int bench(Runner& runner, const Teacher& teacher, int prompt, int generate) {
     cudaEvent_t begin, end;
     CUDA(cudaEventCreate(&begin));
     CUDA(cudaEventCreate(&end));
+    // Nsight Compute in graph mode can count an entire token in a single range.
+    // Collect counters in a separate run, as profiling changes wall-clock timing.
+    const bool counters = std::getenv("QAT_NCU_STEPS") != nullptr;
     CUDA(cudaEventRecord(begin, runner.cuda_stream()));
     const auto wall0 = clock::now();
     for (int i = 0; i < generate; ++i) {
+        const bool profile = counters && (i == 0 || i == generate / 2 || i == generate - 1);
+        if (profile)
+            CUDA(cudaProfilerStart());
         const auto a = clock::now();
         next = runner.step(next, prompt + i);
         ms.push_back(std::chrono::duration<double, std::milli>(clock::now() - a).count());
+        if (profile)
+            CUDA(cudaProfilerStop());
         out.push_back(next);
     }
     CUDA(cudaEventRecord(end, runner.cuda_stream()));
@@ -446,7 +485,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage");
         const std::string model = argv[1], mode = argv[2], teacher_path = argv[3];
         int prompt = 2048, generate = 256, chunks = 0, ctx = 0;
-        bool graphs = true;
+        bool graphs = true, force_orin = false;
         std::string out;
         for (int i = 4; i < argc; ++i) {
             const std::string a = argv[i];
@@ -463,6 +502,8 @@ int main(int argc, char** argv) {
                 chunks = std::stoi(value());
             else if (a == "--out")
                 out = value();
+            else if (a == "--orin")
+                force_orin = true;
             else if (a == "--eager")
                 graphs = false;
             else
@@ -476,13 +517,13 @@ int main(int argc, char** argv) {
         else
             throw std::invalid_argument("usage");
         const int unit = attention_stage * attention_span;
-        Runner runner(model, (ctx + unit - 1) / unit * unit, graphs);
+        Runner runner(model, (ctx + unit - 1) / unit * unit, graphs, force_orin);
         return mode == "--bench" ? bench(runner, teacher, prompt, generate)
                                  : compare(runner, teacher, chunks, out);
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "%s\nusage: qwen35-decode MODEL.gguf --bench TEACHER.kld [--prompt N] "
-                             "[--generate N] [--eager]\n"
-                             "       qwen35-decode MODEL.gguf --kl TEACHER.kld [--chunks N] [--out FILE]\n",
+                             "[--generate N] [--eager] [--orin]\n"
+                             "       qwen35-decode MODEL.gguf --kl TEACHER.kld [--chunks N] [--out FILE] [--orin]\n",
                      e.what());
         return 2;
     } catch (const std::exception& e) {

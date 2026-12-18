@@ -54,21 +54,21 @@ __device__ inline float warp_max(float x) {
 
 // Quantize the BF16 input to int8 in blocks of 32, as llama.cpp's q8_1: d = max |x| / 127.
 // ds[h] = (d, d * sum of the codes in half-block h), so 16-code pieces get Q4_K's minimum term.
-template <int K>
+template <int K, int Threads = gemv_threads>
 __device__ inline void quantize_input(const B* __restrict__ x, int8_t* q, float2* ds) {
     // Each thread takes 8 consecutive values; four neighbouring threads hold one block of 32.
     // All loads are issued before any reduction, so the prologue costs about one load latency.
-    constexpr int vecs = K / 8, rounds = (vecs + gemv_threads - 1) / gemv_threads;
+    constexpr int vecs = K / 8, rounds = (vecs + Threads - 1) / Threads;
     static_assert(K % 32 == 0, "K must be a multiple of 32");
     uint4 raw[rounds];
 #pragma unroll
     for (int j = 0; j < rounds; ++j) {
-        const int i = threadIdx.x + gemv_threads * j;
+        const int i = threadIdx.x + Threads * j;
         raw[j] = i < vecs ? __ldg(reinterpret_cast<const uint4*>(x) + i) : make_uint4(0, 0, 0, 0);
     }
 #pragma unroll
     for (int j = 0; j < rounds; ++j) {
-        const int i = threadIdx.x + gemv_threads * j;
+        const int i = threadIdx.x + Threads * j;
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw[j]);
         float v[8];
 #pragma unroll
@@ -169,16 +169,17 @@ __device__ inline float piece_math(int u, int4 code, int4 head, const int8_t* q,
 
 // y = W x for a single input vector. L lanes share a row, each taking every L-th 16-byte piece;
 // a lane issues the loads of all its pieces before any arithmetic. A block quantizes x once into
-// shared memory and then strides over groups of 256 / L rows. Outputs:
+// shared memory and then strides over groups of Threads / L rows. Outputs:
 //   bf16    y[r] = bf16(W x)
 //   f32     y[r] = W x (logits)
 //   swiglu  y[r] = bf16(rounded(silu(bf16(Wg x))) * bf16(Wu x)), as qwen.c's swiglu kernel.
 // With Pre, the input was quantized beforehand by quantize<K> into (pq, pds) and x is unused.
-template <Weight W, int K, Out O, int L, bool Pre = false>
-__global__ void __launch_bounds__(gemv_threads)
+template <Weight W, int K, Out O, int L, bool Pre = false, int Threads = gemv_threads>
+__global__ void __launch_bounds__(Threads)
     gemv(Matrix m, Matrix up, const B* __restrict__ x, void* __restrict__ y,
          const int8_t* __restrict__ pq = nullptr, const float2* __restrict__ pds = nullptr) {
-    constexpr int pieces = W == Weight::q4k ? K / 32 : K / 16, rows_per_block = gemv_threads / L;
+    constexpr int pieces = W == Weight::q4k ? K / 32 : K / 16, rows_per_block = Threads / L;
+    static_assert(Threads % 32 == 0, "quantization requires full warps");
     constexpr int per = (pieces + L - 1) / L, mats = O == Out::swiglu ? 2 : 1;
     static_assert(32 % L == 0, "a row's lanes must sit in one warp");
     __shared__ __align__(16) int8_t sq[Pre ? 16 : K];
@@ -189,7 +190,7 @@ __global__ void __launch_bounds__(gemv_threads)
         q = pq;
         ds = pds;
     } else {
-        quantize_input<K>(x, sq, sds);
+        quantize_input<K, Threads>(x, sq, sds);
     }
     const int lane = threadIdx.x % L;
     for (int row = blockIdx.x * rows_per_block + threadIdx.x / L; row < m.rows;

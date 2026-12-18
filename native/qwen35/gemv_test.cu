@@ -2,6 +2,7 @@
 // product, then time each product and report the bandwidth over the weight bytes.
 #include "gguf_model.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <random>
@@ -19,9 +20,26 @@ static std::vector<float> dequantize(const GgufTensor& t) {
     return w;
 }
 
-template <Weight W, int K, Out O, int L, bool Pre = false>
+// Rotate independent copies of the weights so that small matrices do not stay in L2
+// during graph replay. Allocate and populate them outside the timed region.
+static quant::Matrix replica(DeviceArena& arena, quant::Matrix m) {
+    const size_t elements = size_t(m.rows) * m.cols;
+    const size_t bytes = m.scales ? elements : elements / 256 * sizeof(quant::BlockQ4K);
+    auto* data = arena.alloc<uint8_t>(bytes);
+    CUDA(cudaMemcpy(data, m.data, bytes, cudaMemcpyDeviceToDevice));
+    m.data = data;
+    if (m.scales) {
+        auto* scales = arena.alloc<__half>(elements / 32);
+        CUDA(cudaMemcpy(scales, m.scales, elements / 32 * sizeof(__half), cudaMemcpyDeviceToDevice));
+        m.scales = scales;
+    }
+    return m;
+}
+
+template <Weight W, int K, Out O, int L, bool Pre = false, int Threads = quant::gemv_threads>
 static void check(const char* label, const GgufFile& file, const std::string& name,
-                  const std::string& up_name, DeviceArena& arena, int sms) {
+                  const std::string& up_name, bool streaming, int sms) {
+    DeviceArena arena;
     const GgufTensor& t = file.at(name);
     if (t.ne[0] != K)
         throw std::runtime_error(name + ": unexpected width");
@@ -50,13 +68,18 @@ static void check(const char* label, const GgufFile& file, const std::string& na
                    : static_cast<void*>(arena.alloc<__nv_bfloat16>(m.rows));
 
     int per_sm = 0;
-    CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, quant::gemv<W, K, O, L, Pre>,
-                                                       quant::gemv_threads, 0));
-    const int rows_per_block = quant::gemv_threads / L;
+    CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, quant::gemv<W, K, O, L, Pre, Threads>,
+                                                       Threads, 0));
+    const int rows_per_block = Threads / L;
     const char* full = std::getenv("GRID_FULL");
+    if (const char* blocks = std::getenv("GRID_BLOCKS_PER_SM")) {
+        per_sm = std::stoi(blocks);
+        if (per_sm < 1 || per_sm > 32)
+            throw std::runtime_error("GRID_BLOCKS_PER_SM must be in [1, 32]");
+    }
     const int waves = full && *full == '1' ? 1 << 20 : sms * per_sm;
     const int grid = std::min((m.rows + rows_per_block - 1) / rows_per_block, waves);
-    quant::gemv<W, K, O, L, Pre><<<grid, quant::gemv_threads>>>(m, up, dx, dy, pq, pds);
+    quant::gemv<W, K, O, L, Pre, Threads><<<grid, Threads>>>(m, up, dx, dy, pq, pds);
     CUDA(cudaGetLastError());
     CUDA(cudaDeviceSynchronize());
 
@@ -89,14 +112,29 @@ static void check(const char* label, const GgufFile& file, const std::string& na
     CUDA(cudaEventCreate(&a));
     CUDA(cudaEventCreate(&b));
     // Replay the launches from a CUDA graph, as the runner does, so launch gaps do not count.
-    const int reps = 50;
+    const size_t bytes = t.bytes * (O == Out::swiglu ? 2 : 1);
+    constexpr size_t working_set = 192 << 20;
+    const int copies = streaming ? int((working_set + bytes - 1) / bytes) : 1;
+    std::vector<quant::Matrix> weights{m}, gates{up};
+    for (int i = 1; i < copies; ++i) {
+        weights.push_back(replica(arena, m));
+        if constexpr (O == Out::swiglu)
+            gates.push_back(replica(arena, up));
+    }
+    const int reps = ((50 + copies - 1) / copies) * copies;
     cudaStream_t stream;
     CUDA(cudaStreamCreate(&stream));
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    for (int i = 0; i < reps; ++i)
-        quant::gemv<W, K, O, L, Pre><<<grid, quant::gemv_threads, 0, stream>>>(m, up, dx, dy, pq, pds);
+    for (int i = 0; i < reps; ++i) {
+        if constexpr (Pre) {
+            if (streaming)
+                quant::quantize<K><<<1, quant::gemv_threads, 0, stream>>>(dx, pq, pds);
+        }
+        quant::gemv<W, K, O, L, Pre, Threads><<<grid, Threads, 0, stream>>>(
+            weights[i % copies], gates[i % gates.size()], dx, dy, pq, pds);
+    }
     CUDA(cudaStreamEndCapture(stream, &graph));
     CUDA(cudaGraphInstantiate(&exec, graph, 0));
     CUDA(cudaGraphLaunch(exec, stream));
@@ -106,26 +144,44 @@ static void check(const char* label, const GgufFile& file, const std::string& na
     CUDA(cudaEventSynchronize(b));
     float ms = 0;
     CUDA(cudaEventElapsedTime(&ms, a, b));
-    const double bytes = double(t.bytes) * (O == Out::swiglu ? 2 : 1);
+    CUDA(cudaGraphExecDestroy(exec));
+    CUDA(cudaGraphDestroy(graph));
+    CUDA(cudaStreamDestroy(stream));
+    CUDA(cudaEventDestroy(a));
+    CUDA(cudaEventDestroy(b));
     std::printf("%-28s L %2d pre %d rows %6d K %5d  rel L2 err %.2e  max/rms %.2e  %7.1f us  %6.1f GB/s  grid %d\n",
                 label, L, int(Pre), m.rows, K, std::sqrt(err / ref_norm), worst, 1000 * ms / reps,
                 bytes * reps / (ms * 1e6), grid);
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: qwen35-gemv-test MODEL.gguf\n");
+    const bool orin = argc == 3 && std::strcmp(argv[2], "--orin") == 0;
+    const bool streaming = orin || (argc == 3 && std::strcmp(argv[2], "--stream") == 0);
+    if (argc != 2 && !streaming) {
+        std::fprintf(stderr, "usage: qwen35-gemv-test MODEL.gguf [--stream|--orin]\n");
         return 2;
     }
     try {
         GgufFile file(argv[1]);
-        DeviceArena arena;
         int sms = 0;
         CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         const std::string M = "blk.0.";
+        if (orin) {
+            check<Weight::q8, 2560, Out::bf16, 32, false, 128>(
+                "Q8_0 attn_qkv", file, M + "attn_qkv.weight", "", true, sms);
+            check<Weight::q8, 4096, Out::bf16, 32>(
+                "Q8_0 ssm_out", file, M + "ssm_out.weight", "", true, sms);
+            check<Weight::q4k, 2560, Out::swiglu, 32, false, 128>(
+                "Q4_K ffn_gate+up swiglu", file, M + "ffn_gate.weight", M + "ffn_up.weight", true, sms);
+            check<Weight::q4k, 9216, Out::bf16, 32>(
+                "Q4_K ffn_down", file, M + "ffn_down.weight", "", true, sms);
+            check<Weight::q4k, 2560, Out::f32, 32, false, 128>(
+                "Q4_K token_embd (logits)", file, "token_embd.weight", "", true, sms);
+            return 0;
+        }
 #define CHECK(W, K, O, L, label, name, up) \
-    check<Weight::W, K, Out::O, L>(label, file, name, up, arena, sms); \
-    check<Weight::W, K, Out::O, L, true>(label, file, name, up, arena, sms)
+    check<Weight::W, K, Out::O, L>(label, file, name, up, streaming, sms); \
+    check<Weight::W, K, Out::O, L, true>(label, file, name, up, streaming, sms)
         CHECK(q8, 2560, bf16, 8, "Q8_0 attn_qkv", M + "attn_qkv.weight", "");
         CHECK(q8, 2560, bf16, 16, "Q8_0 attn_qkv", M + "attn_qkv.weight", "");
         CHECK(q8, 2560, bf16, 32, "Q8_0 attn_qkv", M + "attn_qkv.weight", "");

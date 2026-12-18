@@ -69,6 +69,10 @@ public:
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
 
+    // On shared-memory systems let Linux reclaim already copied GGUF pages during
+    // loading. The read-only mapping stays valid, including pages shared by tensors.
+    void discard_pages() const { madvise(map, size, MADV_DONTNEED); }
+
     const GgufTensor& at(const std::string& name) const {
         auto it = tensors.find(name);
         if (it == tensors.end())
