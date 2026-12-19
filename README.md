@@ -1,6 +1,6 @@
 # Qwen3.5-4B 양자화와 추론 평가
 
-[INT3 · INT2 · Ternary 변환과 로컬 CUDA 벤치마크](docs/lowbit.md)
+[PrismML Ternary Bonsai 2 4B 실측과 가중치 분석](docs/bonsai.md) · [INT3 · INT2 · Ternary 변환과 로컬 CUDA 벤치마크](docs/lowbit.md)
 
 [QAT 공개 모델과 L4 학습 결과](docs/qat-l4.md) · [A100 decode 프로파일](docs/a100-decode-roof.md) · [L4 decode 프로파일과 속도 상한](docs/l4-decode-roof.md) · [Jetson Orin 8GB 포팅](docs/edge-decode.md)
 
