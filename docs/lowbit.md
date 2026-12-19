@@ -19,7 +19,7 @@
 아래 명령은 같은 BF16 파일을 원본과 기반 모델로 사용한다. [저장소 준비 절차](../README.md#준비)에 따라 설정한 llama.cpp 소스와 PyTorch, NumPy, gguf-py가 설치된 Python 환경이 필요하다. CPU에서 변환하려면 `--device cpu`를 사용한다.
 
 ```bash
-py=build/venv-qat/bin/python
+py=.venv/bin/python
 T=runs/4b-files/ggml-org/Qwen3.5-4B-BF16.gguf
 D=runs/ternary-new
 "$py" -m qat.convert --base "$T" --teacher "$T" --format ternary \

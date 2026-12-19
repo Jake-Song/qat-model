@@ -32,7 +32,7 @@ M=runs/bonsai-001/Ternary-Bonsai-2-4B-PTQ1_0.gguf
 [자체 TQ1_0 변환](lowbit.md#bf16에서-tq1_0으로-변환)을 먼저 실행한다. 아래 명령은 BF16 기준 분포와 평가용 토큰 ID를 새로 생성한다. `qbench`는 기준선용 Q8_0 모델도 생성한다. 기존 경로와 겹치지 않도록 각 평가에 새 출력 디렉터리를 사용한다.
 
 ```bash
-py=build/venv-qat/bin/python
+py=.venv/bin/python
 T=runs/4b-files/ggml-org/Qwen3.5-4B-BF16.gguf
 D=runs/ternary-new
 R="$D/reference"

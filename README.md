@@ -6,14 +6,18 @@
 
 ## 준비
 
-Linux, Git, OpenMP를 지원하는 C++17 컴파일러, Python 3.11 이상, CMake가 필요하다. A100 빌드는 CUDA toolkit과 NVIDIA 드라이버가 필요하다. 아래 명령은 이 저장소 루트에서 실행한다. llama.cpp의 고정 커밋은 `a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5`다. 기존 체크아웃을 덮어쓰지 말고 해당 소스 경로를 지정한다.
+Linux, Git, OpenMP를 지원하는 C++17 컴파일러, Python 3.11 이상, CMake가 필요하다. CUDA 빌드에는 CUDA toolkit과 NVIDIA 드라이버가 필요하다. 아래 명령은 저장소 루트에서 실행한다. llama.cpp의 고정 커밋은 `a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5`다. 기존 체크아웃을 덮어쓰지 말고 해당 소스 경로를 지정한다.
+
+빌드, 평가, 삼진 변환과 QAT는 루트의 `.venv`를 공유한다. 아래 설치 예시는 CUDA 12.6용 PyTorch를 사용한다. 이미 설치한 환경을 다시 사용할 때는 `source .venv/bin/activate`로 활성화한다.
 
 ```bash
 export LLAMA_SRC="$HOME/llama.cpp"
 git -C "$LLAMA_SRC" rev-parse HEAD
-uv venv --python 3.13 .venv
+test -x .venv/bin/python || uv venv --python 3.13 .venv
 source .venv/bin/activate
-uv pip install cmake ninja "$LLAMA_SRC/gguf-py"
+uv pip install 'torch==2.14.1+cu126' --index-url https://download.pytorch.org/whl/cu126
+uv pip install cmake ninja "$LLAMA_SRC/gguf-py" numpy pyarrow tokenizers
+uv pip check
 export BUILD="$PWD/build/cpu"
 scripts/build.sh cpu
 python -m unittest discover -s tests -v
@@ -21,20 +25,9 @@ python -m unittest discover -s tests -v
 
 검증 환경은 Python 3.13.7, NumPy 2.5.5, 로컬 gguf-py 0.19.0, CMake 4.5.1, Ninja 1.13.2다. 빌드 병렬도 기본값은 4이며 `JOBS`로 조절한다.
 
-## CPU 통합 검사
-
-```bash
-mkdir -p runs
-curl -L -f https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M.gguf -o runs/stories15M.gguf
-scripts/smoke.sh runs/stories15M.gguf runs/check-dense
-scripts/smoke.sh runs/stories15M.gguf runs/check-hybrid hybrid
-```
-
-공개 소형 모델 SHA256을 검사한다. 첫 실행은 Stories15M의 BF16과 Q8_0을 평가한다. 두 번째는 같은 tokenizer와 임의 가중치로 GDN 한 층, full attention 한 층으로 된 작은 qwen35 모델을 생성한다. 두 번 독립적으로 만든 Q8_0의 블록 코드·스케일·레이어·출력 지표 일치를 검사한다. 합성 모델의 태스크 정답률, 소형 모델의 처리량은 성능 판단에서 제외한다. 두 실행 모두 127.0.0.1의 임시 포트에 llama-server를 띄우고 종료한다.
-
 ## Q8_0 후보 만들기
 
-평가와 함께 실행하려면 아래 A100 명령에 `--methods reference fp16 mse --steps 16`을 추가한다. 기본값은 기준선 측정만 수행한다. CPU 통합 검사 스크립트는 세 방식을 모두 실행한다.
+세 방식을 모두 평가하려면 아래 A100 명령의 `--methods`를 `--methods reference fp16 mse`로 바꾼다. 이 옵션을 생략하면 기준선만 측정한다.
 
 | 방식 | 계산 | 검사 |
 |---|---|---|
@@ -116,8 +109,8 @@ python -m qbench --local --r0-gpu-layers 18 --bin build/local/bin --bf16 data/R0
 - PP와 decode는 서버가 보고한 tok/s다. E2E는 생성 토큰 수를 요청 전송부터 마지막 SSE 종료 이벤트까지의 시간으로 나눈 값이다. 서버의 토큰 간격과 클라이언트의 내용 도착 간격을 구분한다. GPU 메모리는 서버 실행 중 200ms마다 표집한 장치 전체 사용량이다. 전용 GPU에서 측정하며 표집 사이의 순간 피크는 놓칠 수 있다.
 - 속도 CV가 3%를 넘으면 재측정 표시를 남긴다. CPU smoke와 단일 요청 기준선은 최종 채택 판정을 내리지 않는다. 동시 부하와 전체 데이터셋 평가는 별도로 수행한다.
 
-## 이어서 실행하기와 커널 분석
+## 이어서 실행하기
 
 `--reuse-conversions DIR`은 같은 원본과 바이너리로 생성한 신뢰할 수 있는 이전 실행의 R2 및 후보를 읽는다. `--reuse-teacher DIR`은 같은 장비와 설정에서 R0까지 마친 실행의 결과, 토큰 ID, 보존한 KLD 파일을 사용한다. 새 출력 디렉터리와 같은 파일시스템에 있어야 한다. R0와 R3은 어휘와 병합 규칙이 같지만 패딩 ID, NFC 정규화, 명시적 false 설정이 다르다. 이 차이는 허용하고, 모든 태스크의 실제 입력 토큰 ID가 같은지 실행 중에 검사한다.
 
-`scripts/profile.sh runs/a100-dev-001/R2-Q8_0.gguf data/dev.txt runs/profile`은 Nsight Systems로 배치별 CUDA 커널 시간과 호출 수를 집계한다. Unsloth판은 양자화하지 않는 `ssm_a` 값이 R2와 다르다. `python -m qbench.ssm_control`로 그 영향만 분리할 수 있다.
+Unsloth판은 양자화하지 않는 `ssm_a` 값이 R2와 다르다. `python -m qbench.ssm_control`로 그 영향만 분리할 수 있다.
