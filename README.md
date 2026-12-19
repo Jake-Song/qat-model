@@ -1,12 +1,8 @@
 # Qwen3.5-4B 양자화와 추론 평가
 
-[PrismML Ternary Bonsai 2 4B 실측과 가중치 분석](docs/bonsai.md) · [INT3 · INT2 · Ternary 변환과 로컬 CUDA 벤치마크](docs/lowbit.md)
+[Ternary Bonsai와 자체 삼진 모델 비교](docs/bonsai.md) · [TQ1_0 변환과 CUDA 구현](docs/lowbit.md)
 
-[QAT 공개 모델과 L4 학습 결과](docs/qat-l4.md) · [A100 decode 프로파일](docs/a100-decode-roof.md) · [L4 decode 프로파일과 속도 상한](docs/l4-decode-roof.md) · [Jetson Orin 8GB 포팅](docs/edge-decode.md)
-
-[실험 설계와 판정 기준](docs/experiment.md) · [실험 실행 우선순위](docs/experiment.md#실험-실행-우선순위) · [양자화 기법과 지표](docs/quantization-guide.md) · [C++ 변환기](native/quantize/) · [네이티브 decode 실행기](docs/native-decode.md) · [CPU 검증 결과](docs/scale-smoke.md) · [실행 도구](qbench/__main__.py)
-
-**[int4 QAT 모델](docs/qat.md)은 공식 Q4_K_M과 같은 크기에서 KL이 23~56% 낮다.** 품질은 로컬 GPU에서 평가했고, 공개 QAT 모델의 네이티브 decode 속도는 L4와 A100에서 측정했다. 1~3순위인 기준선 측정, FP16 스케일을 이용한 재반올림, 블록별 MSE 스케일 탐색을 구현했다. BF16에서 llama.cpp 기본 Q8_0을 생성하고, 공식·Unsloth·직접 변환한 후보 GGUF를 같은 실행 파일과 입력으로 비교한다. 모델을 한 번에 하나씩 실행한다. 저장소 밖의 llama.cpp 소스는 수정하지 않는다.
+[C++ 변환기](native/quantize/) · [네이티브 decode 실행기](native/qwen35/) · [평가 도구](qbench/__main__.py)
 
 ## 준비
 
@@ -95,8 +91,6 @@ python -m qbench --local --r0-gpu-layers 18 --bin build/local/bin --bf16 data/R0
     --corpus data/dev.txt --tasks data/dev.jsonl --out runs/local-001
 ```
 
-RTX 2080 SUPER에서 Q8_0의 평균 KL은 기본 0.00329, `fp16` 0.00346, `mse` 0.00340이었다. 가중치 오차를 줄인 두 방식 모두 KL 기준(기본 대비 +2% 이내)을 통과하지 못했다.
-
 ## 태스크 입력
 
 한 줄에 한 문항이며 `id`는 전체 파일에서 고유해야 한다. [입력 예제](examples/smoke.jsonl)는 채점기 테스트 전용이다.
@@ -120,7 +114,7 @@ RTX 2080 SUPER에서 Q8_0의 평균 KL은 기본 0.00329, `fp16` 0.00346, `mse` 
 
 - KL은 llama-perplexity가 저장한 16비트 압축 기준 분포와 비교한다. R0 자기 비교도 0과 조금 다를 수 있다. Top-1은 다음 토큰 일치율이다.
 - PP와 decode는 서버가 보고한 tok/s다. E2E는 생성 토큰 수를 요청 전송부터 마지막 SSE 종료 이벤트까지의 시간으로 나눈 값이다. 서버의 토큰 간격과 클라이언트의 내용 도착 간격을 구분한다. GPU 메모리는 서버 실행 중 200ms마다 표집한 장치 전체 사용량이다. 전용 GPU에서 측정하며 표집 사이의 순간 피크는 놓칠 수 있다.
-- 속도 CV가 3%를 넘으면 재측정 표시를 남긴다. CPU smoke와 단일 요청 기준선은 최종 채택 판정을 내리지 않는다. 동시 부하, 교차 반복과 통계 판정, 전체 데이터셋 평가는 [후속 실험](docs/experiment.md) 범위다.
+- 속도 CV가 3%를 넘으면 재측정 표시를 남긴다. CPU smoke와 단일 요청 기준선은 최종 채택 판정을 내리지 않는다. 동시 부하와 전체 데이터셋 평가는 별도로 수행한다.
 
 ## 이어서 실행하기와 커널 분석
 

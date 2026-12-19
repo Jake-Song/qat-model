@@ -1,213 +1,81 @@
-# PrismML Ternary Bonsai 2 4B 실측
+# Ternary Bonsai 2 4B와 자체 삼진 PTQ 비교
 
-[공식 모델](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/tree/50ebba61be85e5be07e8083db468ace0fc1bac43)의 Q2_0을 로컬 RTX 2080 SUPER 8GB에서 실행했다. **295문항 중 123개를 맞혔고, 293개에서 유효한 선택지를 냈다.** 기존 전체 삼진 PTQ는 유효한 선택지를 하나도 내지 못했다. Bonsai와 BF16의 정답률 차이는 16.95%p였다.
+[PrismML 배포 파일](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/tree/50ebba61be85e5be07e8083db468ace0fc1bac43) · [자체 TQ1_0 구현](lowbit.md) · [가중치 비교 코드](../qat/bonsai.py) · [평가 코드](../qat/bonsai_bench.py)
 
-세 가지 공식 GGUF 모두 텍스트 추론에 사용했다. 프로젝트 루트에서 가장 작은 PTQ1_0으로 한 번 질의하는 명령은 아래와 같다.
+## 모델과 저장 형식
+
+공식 Bonsai 세 파일은 같은 삼진 코드와 스케일을 서로 다른 방식으로 저장한다. 자체 PTQ는 Qwen3.5-4B BF16에서 코드를 새로 계산한다. 비교할 때는 변환 대상과 그룹 크기를 함께 확인한다.
+
+| 모델 | 형식 | 가중치 묶음 | 코드와 FP16 스케일 |
+|---|---|---:|---|
+| 공식 Bonsai | PTQ1_0 | 128개 | 3진 코드 26바이트 + 스케일 2바이트 |
+| 공식 Bonsai | PQ2_0 | 128개 | 2비트 코드 32바이트 + 스케일 2바이트 |
+| 공식 Bonsai | Q2_0 | 64개 × 2 | 2비트 코드 32바이트 + 동일한 스케일을 두 번 저장해 4바이트 |
+| 자체 전체 PTQ | TQ1_0 | 256개 | 3진 코드 52바이트 + 스케일 2바이트 |
+
+Bonsai는 공유 임베딩을 포함한 201개 행렬을 삼진화하고 GDN의 `ssm_alpha`, `ssm_beta` 등 225개 텐서를 F32로 저장한다. 자체 전체 PTQ는 BF16 행렬 249개를 변환한다. 로컬 BF16이 PrismML의 학습 원본과 동일한지는 확인되지 않았다.
+
+## 보관한 PTQ1_0 실행
+
+PTQ1_0과 PQ2_0에는 [PrismML llama.cpp 빌드 12368](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12368-cefef7c)을 사용한다. 아래 명령은 저장소 루트에서 실행한다.
 
 ```bash
-build/llama-prism-b12368-cefef7c/llama-cli \
-    -m runs/bonsai-001/Ternary-Bonsai-2-4B-PTQ1_0.gguf -ngl 999 -fa on -c 4096 \
+P=build/llama-prism-b12368-cefef7c
+M=runs/bonsai-001/Ternary-Bonsai-2-4B-PTQ1_0.gguf
+"$P/llama-cli" -m "$M" -ngl 999 -fa on -c 4096 \
     --reasoning off --temp 0 --single-turn -n 1024 \
     -p '한 상자에 연필이 12자루씩 3상자가 있다. 5자루를 쓰면 몇 자루가 남는지 식과 답을 적어 줘.'
 ```
 
-같은 1,024토큰 상한에서 Bonsai는 추론을 끄면 상자 수를 놓쳐 7자루라고 답했고, `--reasoning on`을 주면 12 × 3 − 5 = 31을 맞혔다. INT4 QAT는 두 경우 모두 정답이었다. 아래의 객관식 평가는 이 예시와 별개다.
+## 동일한 실행기에서 비교하기
 
-## 같은 llama.cpp에서 비교한 품질
-
-| 모델 | 파일 GB | PPL ↓ | 평균 KL ↓ | Top-1 일치 | KMMLU /225 | MMLU-Pro /70 | 정답 /295 | 유효 /295 | 기존 32문항 정답 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Qwen3.5-4B BF16 | 8.424 | 8.8565 | 기준 | 기준 | 135 | 38 | 173 (58.64%) | 294 | 22 |
-| 로컬 INT4 QAT | 3.032 | 8.9065 | 0.0278 | 93.316% | 136 | 41 | 177 (60.00%) | 294 | 23 |
-| 전체 INT3 | 1.822 | 10.3307 | 0.2307 | 78.792% | 113 | 29 | 142 (48.14%) | 284 | 18 |
-| 전체 INT2 | 1.395 | 37.1339 | 1.5854 | 48.361% | 37 | 0 | 37 (12.54%) | 127 | 3 |
-| **Bonsai Q2_0** | **1.212** | **15.2659** | **0.4988** | **71.783%** | **97** | **26** | **123 (41.69%)** | **293** | **12** |
-| 자체 전체 삼진 PTQ → Q2_0 | 1.197 | 20,741.2536 | 7.9752 | 2.385% | 0 | 0 | 0 (0.00%) | 0 | 0 |
-
-- BF16만 맞힌 문항은 75개, Bonsai만 맞힌 문항은 25개다. INT3와 비교하면 각각 INT3만 55개, Bonsai만 36개였다. 표본이 작고 두 데이터셋의 문항 수가 다르다. 합계는 두 과제의 정답 수를 더한 값이다.
-- [이전 실험](lowbit.md)의 전체 INT3·INT2·삼진 PTQ는 BF16의 249개 행렬을 변환했고, [로컬 INT4 QAT](qat.md)는 FFN에 GPTQ와 층별 학습을 적용했다. 자체 삼진 모델의 원래 TQ1_0은 0.902GB다. 비교 시 Q2_0으로 다시 패킹하고 복원값이 전부 일치하는지 검사했다. 이번 표의 32문항도 현재 llama.cpp에서 채점했다. 이전 네이티브 실행기의 점수와 차이가 있을 수 있다.
-- 공통 실행기는 [llama.cpp a4d4f2f](https://github.com/ggml-org/llama.cpp/tree/a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5)이다. WikiText-2 raw validation 첫 32 × 1,024토큰에서 구간당 511개씩 총 16,352개 위치를 채점했다. 평균 KL은 BF16에서 해당 모델 방향이며 Top-1은 두 모델이 고른 다음 토큰의 일치율이다. BF16 PPL은 원래 로그 기준이고 압축된 기준 분포의 PPL은 8.848684다.
-- BF16의 기준 분포를 다시 만들고 SHA-256을 대조했다. BF16 객관식 답변은 같은 실행기와 입력으로 측정한 기존 qbench 결과를 재사용했다. 모델 간 어휘와 병합 규칙은 같지만 BOS와 정규화 관련 메타데이터에 차이가 있어 각 문항의 실제 토큰 ID까지 확인했다.
-- [입력 구성](../qbench/devset.py)은 KMMLU dev 45개 분야 각 5문항과 MMLU-Pro validation 70문항이다. 사고 과정 없이 알파벳 한 글자를 요청하고 최대 8토큰을 greedy로 생성했다. 첫 답이 보기 범위 밖이거나 형식이 맞지 않으면 오답이다. 공식 벤치마크의 길게 추론하는 설정과는 조건이 다르다.
-
-## 추론 모드에 따른 변화
-
-PrismML PTQ1_0으로 [기존 32문항](lowbit.md#비교-조건)을 다시 풀었다. 295문항 평가와 달리 두 모드 모두 답변당 최대 3,072토큰을 허용했다. 질문과 선택지, 알파벳 한 글자 출력 지시, greedy 설정은 같다. 추론을 끄면 빈 사고 블록을 닫은 채로 시작하고, 켜면 사고 블록을 열린 채로 시작한다. 후자는 종료 태그 뒤 답만 채점한다. 종료 태그가 없으면 오답으로 처리한다.
-
-| 추론 | KMMLU /16 | MMLU-Pro /16 | 정답 /32 | 유효 /32 | 토큰 상한 도달 | 생성 토큰 중앙값 | 모델 시간 중앙값(초) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 끔 | 5 | 7 | 12 | 32 | 0 | 2.0 | 0.105 |
-| 켬 | 7 | 9 | 16 | 20 | 12 | 2,167.5 | 13.295 |
-
-추론을 켜면서 새로 맞힌 문항은 6개, 반대로 틀린 문항은 2개였다. 모델 시간은 요청마다 서버가 기록한 입력 처리 시간과 생성 시간을 합친 값이다. 이 표본은 두 과제에서 같은 수를 뽑았고, 토큰 상한에 따라 답변 완료율이 달라진다. 295문항 전체나 무제한 추론 성능으로 일반화하기 어렵다.
-
-## 가중치에서 확인한 내용
-
-[모델 카드](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf)와 [PrismML의 GGML 구현](https://github.com/PrismML-Eng/llama.cpp/blob/cefef7c9d1415814ef2d00ca721ee1b8a6984d55/ggml/src/ggml-common.h)을 참고해 세 파일을 직접 대조했다. **426개 텐서의 이름과 모양, 4,200,857,600개 삼진 코드, 32,819,200개 FP16 스케일, 4,893,696개 F32 값이 모두 일치했다.** 세 파일은 같은 가중치를 저장한다. PTQ1_0이라는 파일 형식만 보고 학습 방법을 추정할 수는 없다.
-
-- 128개당 PTQ1_0은 3진수 코드 26바이트와 스케일 2바이트, PQ2_0은 2비트 코드 32바이트와 스케일 2바이트다. Q2_0은 64개짜리 두 블록에 같은 스케일을 각각 저장해 36바이트가 된다. Q2_0에서 가능한 네 번째 값은 한 번도 쓰이지 않았다.
-- 전체 파라미터의 99.884%에 해당하는 201개 행렬을 삼진화했다. 200개 투영과 입력·출력 공유 임베딩 1개다. 나머지 F32 텐서 225개에는 원본의 BF16 행렬 48개인 GDN의 `ssm_alpha`와 `ssm_beta`도 포함된다. F32 225개 중 217개에서 원본을 FP32로 읽은 값과 한 곳 이상 차이가 났다.
-- [회전 구현](https://github.com/ggml-org/llama.cpp/blob/a4d4f2fd4ec85ec6a0a9ece4870416c1b6cc24f5/src/llama-graph.cpp#L1625)을 따라 입력 차원 2,560·4,096·9,216별 부호와 정규화한 512차원 Hadamard 행렬을 BF16에 적용했다. `ssm_out`은 128차원 헤드 32개를 16그룹 × 2반복 순으로 재배열한 뒤 회전했다. 같은 변환을 가중치 행과 입력 벡터에 적용하면 양자화 전 내적이 보존된다.
-- 가중치 128개씩 묶어 그룹의 최대 절댓값을 RMS로 나눴다. 이 비율의 평균은 회전 전 2.921, 회전 후 2.833이었다. 회전한 BF16과 Bonsai의 전체 코사인 유사도는 0.8469였다. 전체 원소의 31.73%가 0이었다. 69.21%의 그룹에 정확히 42개의 0이 있었고, 42개를 초과한 그룹은 없었다.
-- 비교 원본은 프로젝트에서 사용하던 ggml-org Qwen3.5-4B BF16이다. PrismML이 양자화 직전에 쓴 고정밀 체크포인트와 완전히 같은지 확인할 수 없어, 가중치 차이에는 학습이나 체크포인트의 차이도 포함될 수 있다.
-
-### BF16에서 코드를 얼마나 재현할 수 있었나
-
-각 그룹에서 회전한 가중치의 절댓값이 스케일의 절반 이하면 0, 크면 부호에 따라 ±1로 두었다. 최소제곱은 평균 절댓값의 1.5배에서 시작해 0이 아닌 위치에 해당하는 평균 절댓값으로 8회 갱신한 뒤 FP16으로 저장했다. 0 제한 실험은 절댓값이 큰 86개 이상을 매번 유지했다. 스케일 오차는 절대오차 합을 공식 스케일 합으로 나눈 값이다.
-
-| 방식 | 공식 코드 일치율 | 스케일 상대 오차 |
-|---|---:|---:|
-| 최대 절댓값 | 48.14% | 139.05% |
-| 평균 절댓값 | 81.61% | 32.55% |
-| 최소제곱 | 78.51% | 9.42% |
-| 최소제곱 + 0 최대 42개 | 81.79% | 9.30% |
-| 공식 스케일 + 0 최대 42개 | 81.79% | 0% |
-
-아래 0 비율의 범위는 종류별로 각 층에서 측정한 최솟값과 최댓값이다. 코드 일치율은 0을 제한한 최소제곱 기준이다.
-
-| 행렬 | 개수 | 0 비율 | 0이 42개인 그룹 | 코드 일치율 |
-|---|---:|---:|---:|---:|
-| 공유 임베딩 | 1 | 32.78% | 98.61% | 95.23% |
-| GDN QKV | 24 | 31.33~32.28% | 71.96% | 84.09% |
-| GDN 출력 | 24 | 30.89~32.15% | 63.24% | 81.94% |
-| Attention K | 8 | 25.58~30.49% | 45.91% | 76.57% |
-| FFN gate | 32 | 29.99~32.38% | 69.38% | 78.81% |
-| FFN up | 32 | 30.75~32.03% | 54.93% | 76.22% |
-| FFN down | 32 | 31.06~31.84% | 59.34% | 76.93% |
-
-## 삼진 코드와 스케일 교체 실험
-
-아래 첫 6개 대조군은 모두 같은 201개 행렬만 Q2_0으로 담고, 나머지 225개 텐서에는 Qwen3.5-4B 원본을 FP32로 읽은 값을 썼다. 스케일은 128개씩 공유했다. `plain`만 회전을 사용하지 않았다. 마지막 행은 비교를 위한 공식 모델이다.
-
-| 대조군 | 코드 | 스케일 | PPL ↓ | 평균 KL ↓ | Top-1 일치 |
-|---|---|---|---:|---:|---:|
-| `plain` | 원본에서 최소제곱 | 자체 | 36,611.23 | 8.5853 | 0.459% |
-| `rotated` | 회전 후 최소제곱 | 자체 | 3,663.32 | 6.2073 | 4.636% |
-| `capped` | 회전 후 최소제곱, 0 최대 42개 | 자체 | 7,735.79 | 6.9649 | 3.253% |
-| `recode` | 회전 후 공식 스케일로 재계산, 0 최대 42개 | 공식 | 6,094.52 | 6.7451 | 3.437% |
-| `refit` | 공식 | 원본에 최소제곱으로 재계산 | 63.93 | 2.0615 | 44.551% |
-| `restore` | 공식 | 공식 | 14.31 | 0.5081 | 70.548% |
-| 공식 Bonsai | 공식 | 공식 | 15.27 | 0.4988 | 71.783% |
-
-- **회전만으로는 공식 모델에 도달하지 못했다.** 회전 후 원본 가중치 대비 상대 L2 오차는 자체 최소제곱 0.4325, 공식 모델 0.5456이었다. 가중치 오차가 더 작은 대조군의 예측 품질이 훨씬 낮았다. 0 개수를 제한하면 코드 일치율은 높아졌지만 PPL은 더 나빠졌다.
-- **공식 코드와 스케일 모두 중요했다.** 같은 고정밀 텐서를 둔 `restore`를 기준으로, 코드만 다시 만들었을 때의 손실이 더 컸다. `refit`은 각 그룹의 코드 벡터를 q, 회전한 원본을 x로 두고 스케일을 (q·x)/(q·q)로 계산했다. FP16 반올림 후 양수가 아닌 88개 그룹은 가장 작은 양의 FP16 값으로 제한해 부호를 유지했다. 저장 후 `refit`의 코드, `recode`의 스케일, `restore`의 모든 삼진 행렬을 원본 파일과 다시 대조했다.
-- **고정밀 텐서 교체의 효과는 지표에 따라 달랐다.** `restore`는 공식 모델보다 PPL은 낮았지만 KL이 커졌고 정답은 111/295로 줄었다. KMMLU 90개, MMLU-Pro 21개, 유효한 선택지 287개였다. 이 표본만으로 교체를 권하기 어렵다.
-- 이 실험은 공개 파일로 만든 대조군을 평가했다. PrismML이 학습 중 어떤 코드 선택 기준과 손실함수를 썼는지, 처음부터 삼진 학습이 필요한지는 판별할 수 없다. 자체 학습 실험에서는 회전한 가중치의 MSE와 함께 블록 출력 오차, BF16 대비 KL, 실제 문항 정확도를 추적할 근거가 된다.
-
-### 어떤 부분에서 손실이 큰가
-
-`restore`의 코드 중 한 종류만 `recode`의 코드로 교체했다. 각 행에서 FP16 스케일과 F32 값은 동일하다. 변경률은 선택한 행렬 안에서 실제로 달라진 코드의 비율이다.
-
-| 코드 교체 범위 | 행렬 수 | 변경된 코드 | 변경률 | PPL ↓ | 평균 KL ↓ | Top-1 일치 |
-|---|---:|---:|---:|---:|---:|---:|
-| 교체 없음 | 0 | 0 | — | 14.31 | 0.5081 | 70.55% |
-| 공유 임베딩과 출력 | 1 | 30,307,089 | 4.77% | 18.16 | 0.7541 | 62.95% |
-| FFN | 96 | 513,724,343 | 22.68% | 67.82 | 2.1865 | 40.11% |
-| GDN | 72 | 171,479,265 | 17.03% | 59.67 | 2.0426 | 42.44% |
-| 일반 attention | 32 | 49,390,785 | 16.82% | 17.29 | 0.7388 | 63.05% |
-
-네 대조군 모두 32개 구간 전체에서 KL이 증가했다. FFN과 GDN의 영향이 특히 컸다. GDN은 24개 층의 QKV·gate·출력 투영이며 일반 attention은 8개 층의 Q·K·V·출력 투영이다. 각 범위에서 교체한 코드 수가 다르고, 한 부분만 바꾸면 다른 가중치와의 조합도 달라진다. 이 결과는 가중치당 민감도나 재학습 효과를 직접 측정한 값이 아니다.
-
-## PrismML 빌드에서 비교한 배포 형식
-
-[PrismML llama.cpp 빌드 12368](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12368-cefef7c)에서 같은 BF16 기준 분포로 세 형식을 직접 실행했다. INT4도 같은 빌드에서 다시 평가했다.
-
-| 파일 형식 | 파일 GB | 파일 bit/weight | GPU 모델 버퍼 MiB | PPL ↓ | 평균 KL ↓ | Top-1 일치 | 정답 /295 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| PTQ1_0 | 0.950 | 1.806 | 895.04 | 15.2752 | 0.4992 | 71.77% | 123 |
-| PQ2_0 | 1.146 | 2.181 | 1,082.83 | 15.2648 | 0.4990 | 71.76% | 123 |
-| Q2_0 | 1.212 | 2.306 | 1,145.43 | 15.2648 | 0.4990 | 71.76% | 123 |
-| 로컬 INT4 QAT | 3.032 | 5.767 | 2,881.17 | 8.8919 | 0.0273 | 93.01% | 175 |
-
-세 형식의 선택지가 295개 모두 일치했다. PTQ1_0은 1개 문항에서 원문 출력에 차이가 있었고 채점에는 영향이 없었다. 가중치가 같아도 커널에 따라 연산 결과가 조금 달라진다. INT4의 경우 실행기에 따라 정답 수가 177개와 175개로 달랐다.
-
-GB는 10⁹바이트이며 파일 bit/weight에는 4,205,751,296개 파라미터 외에 스케일과 메타데이터 크기도 포함했다. GPU 모델 버퍼는 서버의 CUDA0 model buffer 항목이다. 33/33층이 GPU로 올라갔고 계산 그래프가 두 부분으로 나뉘었다. 호스트 매핑도 남았다. PTQ1_0의 호스트 매핑은 132.62MiB다. 표의 GPU 버퍼에는 KV 캐시, 순환 상태, 작업 공간, CUDA 런타임이 빠져 있다.
-
-## 단일 요청 처리 속도
-
-로컬 RTX 2080 SUPER 8GB, WSL2, SM75에서 모델마다 서버를 따로 띄웠다. 문맥 4,096, 입력 2,048토큰, 출력 256토큰, 동시 요청 1개, FP16 KV, Flash Attention을 사용했다. 같은 토큰 ID를 넣고 프롬프트 캐시와 조기 종료를 껐다. 매번 2회 예열 후 10회씩 측정했다. 각 요청에서 프롬프트 전체를 평가하고 256토큰을 생성했는지 확인했다. BF16은 18/33층만 GPU에 올라가 속도 비교에서 제외했다.
-
-1차 측정은 일부 가중치 분석과 시간이 겹쳤다. 이후 가중치 분석을 종료하고 각 실행기에서 모델 순서를 뒤집어 단독 재측정했다. 아래에서 첫 decode를 제외한 열은 재측정 결과다. 처리량은 요청별 tok/s의 평균이고 CV는 decode의 표본 변동계수다. E2E에는 입력 처리와 로컬 요청 비용까지 포함된다. 첫 출력은 첫 내용이 도착하기까지의 중앙값, 간격 p99는 내용이 있는 연속 스트리밍 이벤트 사이의 지연이다. 이벤트 한 개에 여러 토큰이 들어갈 수 있다.
-
-| 실행기 | 모델 | 첫 decode | 재측정 decode | CV | Prefill | E2E | 첫 출력 ms | 간격 p99 ms |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| upstream | INT4 QAT | 78.98 | 79.82 | 0.96% | 2,169.7 | 61.82 | 934.3 | 14.12 |
-| upstream | 전체 INT3 | 59.12 | 60.45 | 3.48% | 1,794.3 | 47.73 | 1,147.6 | 18.73 |
-| upstream | 전체 INT2 | 77.97 | 78.28 | 1.76% | 1,350.7 | 53.60 | 1,515.0 | 14.68 |
-| upstream | 자체 삼진 PTQ → Q2_0 | 108.04 | 111.55 | 0.97% | 2,290.8 | 80.46 | 897.2 | 10.34 |
-| upstream | Bonsai Q2_0 | 102.14 | 102.44 | 1.02% | 2,114.5 | 74.00 | 971.3 | 11.03 |
-| PrismML | INT4 QAT | 87.44 | 90.03 | 1.06% | 2,091.8 | 67.13 | 982.5 | 12.47 |
-| PrismML | Bonsai Q2_0 | 125.64 | 127.73 | 1.16% | 2,108.1 | 86.21 | 973.5 | 9.01 |
-| PrismML | Bonsai PQ2_0 | 134.61 | 132.73 | 1.33% | 2,142.1 | 88.92 | 954.8 | 8.81 |
-| PrismML | Bonsai PTQ1_0 | 155.53 | 162.47 | 0.92% | 2,224.1 | 102.63 | 933.4 | 7.25 |
-
-- PrismML에서 PTQ1_0은 INT4 QAT보다 파일이 68.7% 작고 decode는 1.80배, 입력 처리를 포함한 출력 처리량은 1.53배였다. 재측정의 PTQ1_0 prefill 변동계수는 7.66%다. INT4와의 작은 prefill 차이는 해석에 주의가 필요하다.
-- 같은 Q2_0 파일의 decode는 upstream 102.44, PrismML 127.73토큰/초였다. 같은 PrismML 실행기에서 Q2_0 대신 PTQ1_0을 쓰면 1.27배 빨랐다. 실행기와 저장 형식을 모두 바꾼 차이를 저장 형식의 효과로만 해석하면 안 된다.
-- 재측정에서 INT3의 decode 변동계수는 3.48%였고 나머지는 모두 2% 미만이었다. 이전 네이티브 실행기 실험은 입력이 256토큰이고 연산 경로가 달라 이 표와 분리했다. 클라우드 인스턴스나 유료 GPU는 사용하지 않았다.
-
-## 재현
-
-[로컬 빌드와 qbench](../README.md#로컬-gpu에서-측정), [기존 저비트 모델](lowbit.md#재현)과 동일한 입력을 쓴다. 각 실행은 출력 디렉터리를 새로 만든다. `R`은 1,024토큰 × 32개 구간, 속도 2회 예열 후 10회 반복으로 완료한 qbench 경로다. 해당 실행에 `--keep-kld`를 썼다면 아래 기준 분포 재생성 대신 그 파일을 지정해도 된다.
+[자체 TQ1_0 변환](lowbit.md#bf16에서-tq1_0으로-변환)을 먼저 실행한다. 아래 명령은 BF16 기준 분포와 평가용 토큰 ID를 새로 생성한다. `qbench`는 기준선용 Q8_0 모델도 생성한다. 기존 경로와 겹치지 않도록 각 평가에 새 출력 디렉터리를 사용한다.
 
 ```bash
-set -e
-export OPENBLAS_NUM_THREADS=1
 py=build/venv-qat/bin/python
 T=runs/4b-files/ggml-org/Qwen3.5-4B-BF16.gguf
-B=runs/qat-001/Qwen3.5-4B-QAT-Q4_K_M.gguf
-R=runs/local-q4-001
-D=runs/bonsai-new
-mkdir "$D"
-url=https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/resolve/50ebba61be85e5be07e8083db468ace0fc1bac43
-curl -fL "$url/SHA256SUMS" -o "$D/SHA256SUMS"
-for f in PTQ1_0 PQ2_0 Q2_0; do
-    file="Ternary-Bonsai-2-4B-$f.gguf"
-    curl -fL "$url/$file" -o "$D/$file"
-done
-(cd "$D" && sha256sum --check --ignore-missing SHA256SUMS)
-Q="$D/Ternary-Bonsai-2-4B-Q2_0.gguf"
-for f in PTQ1_0 PQ2_0; do
-    "$py" -m qat.bonsai verify "$Q" "$D/Ternary-Bonsai-2-4B-$f.gguf"
-done
-"$py" -m qat.bonsai repack runs/lowbit/ternary-all.gguf "$D/ptq-q2.gguf"
-OPENBLAS_NUM_THREADS=3 "$py" -m qat.bonsai analyze "$T" "$Q" "$D/analysis" --controls --swaps
-"$py" -m qat.bonsai split "$D/analysis/restore.gguf" "$D/analysis/recode.gguf" "$D/split"
-
-build/local/bin/llama-perplexity -m "$T" -ngl 18 -t 8 -fa on -fit off -lv 4 \
-    -ctk f16 -ctv f16 -c 1024 -b 1024 -ub 512 --chunks 32 \
-    -f runs/check-dev-data/dev.txt --kl-divergence-base "$D/teacher.kld" > "$D/teacher.log" 2>&1
-bench=("$py" -m qat.bonsai_bench --reference "$R" --kld "$D/teacher.kld")
-"${bench[@]}" --model "$Q" --out "$D/bonsai"
+D=runs/ternary-new
+R="$D/reference"
+P=build/llama-prism-b12368-cefef7c
+M=runs/bonsai-001/Ternary-Bonsai-2-4B-PTQ1_0.gguf
+"$py" -m qat.bonsai repack "$D/ternary-all.gguf" "$D/ptq-q2.gguf"
+"$py" -m qbench --local --r0-gpu-layers 18 --bin build/local/bin \
+    --bf16 "$T" --threads 8 --ctx 1024 --chunks 32 --keep-kld \
+    --corpus runs/check-dev-data/dev.txt --tasks runs/check-dev-data/dev.jsonl --out "$R"
+bench=("$py" -m qat.bonsai_bench --reference "$R" --kld "$R/teacher.kld" --prism-bin "$P")
+"${bench[@]}" --model "$M" --out "$D/bonsai"
 "${bench[@]}" --model "$D/ptq-q2.gguf" --out "$D/ptq"
-"${bench[@]}" --model "$B" --out "$D/int4"
-for name in int2 int3; do
-    "${bench[@]}" --model "runs/lowbit/$name-all.gguf" --out "$D/$name"
-done
-for name in plain rotated capped refit recode; do
-    "${bench[@]}" --model "$D/analysis/$name.gguf" --quality-only --out "$D/$name"
-done
-"${bench[@]}" --model "$D/analysis/restore.gguf" --out "$D/restore-full"
-for name in embedding ffn gdn attention; do
-    "${bench[@]}" --model "$D/split/$name.gguf" --quality-only --out "$D/$name"
-done
 ```
 
-[PrismML CUDA 12.4 릴리스](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12368-cefef7c)에서 세 형식을 비교하려면 다음 명령을 이어서 실행한다. 재측정에는 같은 평가 명령에 `--speed-only`와 새 출력 경로를 지정한다.
+- `repack`은 자체 TQ1_0을 Q2_0으로 변환한 뒤 복원값이 하나라도 달라지면 중단한다. 두 모델에서 저장 형식까지 맞추려면 아래의 공식 Q2_0도 같은 명령으로 평가한다.
+- 품질은 WikiText-2에서 PPL, BF16 기준 KL, 다음 토큰 Top-1 일치율로 비교한다. KMMLU와 MMLU-Pro는 같은 토큰 ID를 넣고 정답 수와 유효한 답변 수를 따로 집계한다.
+- 속도는 같은 GPU와 실행기에서 입력 2,048토큰과 출력 256토큰으로 비교한다. Prefill과 decode를 구분하고 GPU에 올라간 층 수를 확인한다. BF16 일부만 GPU에 올린 경우 BF16은 품질 기준으로만 쓴다.
+
+## 코드와 스케일을 분리해서 비교하기
+
+공식 파일 간 검증이나 가중치 교체 실험에는 Q2_0이 추가로 필요하다. `verify`는 텐서 이름과 형상, 삼진 코드, 스케일, F32 값과 추론 메타데이터를 대조한다. PQ2_0도 같은 방식으로 검사할 수 있다.
 
 ```bash
-tag=prism-b12368-cefef7c
-P="build/llama-$tag"
-if [ ! -d "$P" ]; then
-    curl -fL "https://github.com/PrismML-Eng/llama.cpp/releases/download/$tag/llama-$tag-bin-linux-cuda-12.4-x64.tar.gz" -o "$D/prism-cuda.tar.gz"
-    echo "587a391b24955766bf5f505ca3d43cad64440fe791f4efa21c663275f4d14298  $D/prism-cuda.tar.gz" | sha256sum -c -
-    tar -xzf "$D/prism-cuda.tar.gz" -C build
-fi
-for f in PTQ1_0 Q2_0 PQ2_0; do
-    "${bench[@]}" --prism-bin "$P" --model "$D/Ternary-Bonsai-2-4B-$f.gguf" --out "$D/prism-$f"
-done
-"${bench[@]}" --prism-bin "$P" --model "$B" --out "$D/prism-int4"
-"${bench[@]}" --prism-bin "$P" --model "$D/Ternary-Bonsai-2-4B-PTQ1_0.gguf" \
-    --thinking-pairs --out "$D/thinking/ptq1"
+url=https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/resolve/50ebba61be85e5be07e8083db468ace0fc1bac43
+Q="$D/Ternary-Bonsai-2-4B-Q2_0.gguf"
+curl -fL "$url/${Q##*/}" -o "$Q"
+curl -fL "$url/SHA256SUMS" -o "$D/SHA256SUMS"
+(cd "$D" && sha256sum --check --ignore-missing SHA256SUMS)
+"$py" -m qat.bonsai verify "$Q" "$M"
+"${bench[@]}" --model "$Q" --out "$D/bonsai-q2"
+"$py" -m qat.bonsai analyze "$T" "$Q" "$D/analysis" --controls --swaps
+"$py" -m qat.bonsai split "$D/analysis/restore.gguf" "$D/analysis/recode.gguf" "$D/split"
 ```
 
-[가중치 분석 코드](../qat/bonsai.py)는 텐서별 통계를 `weights.json`에 저장한다. [평가 코드](../qat/bonsai_bench.py)는 실행 명령과 로그, `result.json`을 남기고 서버 측정 시 `samples.jsonl`, `answers.jsonl`을 기록한다. 로컬 실측 원본은 `runs/bonsai-001/`에 있다. 여기서는 `--controls`와 `--swaps`를 각각 `analysis/`와 `probes/`에 생성했다. 가중치와 실행 파일은 Git 추적 대상에서 제외했다.
+`analyze`는 BF16 가중치에 Bonsai의 부호와 정규화한 512차원 Hadamard 변환을 적용한다. GDN의 `ssm_out`은 먼저 헤드 순서를 맞춘다. 대조군은 모두 같은 201개 행렬을 Q2_0으로 저장하고 나머지는 BF16 원본에서 읽은 값을 F32로 저장한다.
+
+| 대조군 | 삼진 코드 | 스케일 |
+|---|---|---|
+| `plain` | 회전 없이 최소제곱 | 자체 |
+| `rotated` | 회전 후 최소제곱 | 자체 |
+| `capped` | 회전 후 128개당 0을 최대 42개로 제한 | 자체 |
+| `recode` | 공식 스케일로 다시 계산하고 같은 0 개수 제한 적용 | 공식 |
+| `refit` | 공식 | 회전한 가중치에 최소제곱으로 적합 |
+| `restore` | 공식 | 공식 |
+
+`restore`와 `recode`를 비교하면 코드 교체의 영향을, `restore`와 `refit`을 비교하면 스케일 교체의 영향을 볼 수 있다. `split`은 임베딩, FFN, GDN, attention 중 한 종류씩만 `recode`로 교체한다. 각 대조군은 위의 평가 명령에 `--quality-only`를 추가해 같은 BF16 기준 분포로 비교할 수 있다.
