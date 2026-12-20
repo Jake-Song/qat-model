@@ -1,0 +1,386 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1137,7 +1137,7 @@
+ // attention op whose K/V range reaches the host tail copies the used host rows into staging with the copy
+ // engine and reads the all-VRAM alias (ggml_cuda_tier_stage). GGML_CUDA_KV_TIER_STAGING=0 disables it.
+ // The tiered buffers of one device and group (one KV cache) share the staging buffers: their ops must run one at a time, on one stream.
+-#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if defined(GGML_USE_VMM) && CUDA_VERSION >= 12020 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ struct ggml_cuda_tier_entry {
+     int         device;
+     CUdeviceptr va, va2;
+@@ -1429,7 +1429,8 @@
+     std::lock_guard<std::mutex> lock(mutex);
+     static std::map<std::string, ggml_backend_buffer_type *> cache;
+
+-    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || !ggml_cuda_info().devices[device].vmm) {
++    if (CUDA_VERSION < 12020 || device < 0 || device >= ggml_backend_cuda_get_device_count() ||
++            !ggml_cuda_info().devices[device].vmm) {
+         return nullptr;
+     }
+     const std::string name = std::string(GGML_CUDA_NAME) + std::to_string(device) + "_tier_" + (group ? group : "") + "_" + (tag ? tag : "") +
+@@ -3655,6 +3656,14 @@
+     return true;
+ }
+
++// The release leaves fused prefill transforms off on Turing. Limit the
++// measured default to dense PTQ1_0 and respect explicit per-path switches.
++static bool sm75_fwht_mmq_default(int cc) {
++    static const bool enabled = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_SM75") != 0 &&
++                                ggml_cuda_env_tristate("GGML_CUDA_PREFILL_OPT") < 0;
++    return enabled && cc == GGML_CUDA_CC_TURING && !ggml_cuda_batch_invariant();
++}
++
+ // GGML_CUDA_FWHT_MMQ: like ggml_cuda_fwht_q8_find_uses, but every use must be an MMQ mat-mul (prefill widths) of
+ // PTQ1_0/PQ2_0 weights (q8_1 D4 layout), so the rotation can write their shared block_q8_1_mmq rows.
+ static bool ggml_cuda_fwht_mmq_find_uses(const ggml_cgraph * cgraph, const int i_mm, const int cc, ggml_cuda_fwht_q8_uses & u) {
+@@ -3716,6 +3725,8 @@
+     return uses_found > 0 && uses_found == uses_expected && u.K != 0;
+ }
+
++#include "ggml-cuda/graph-ptq1-sm75.cuh"
++
+ // GGML_CUDA_FWHT_MMQ_GLU: GLU(swiglu, split gate/up, not swapped) -> MUL(signs) -> RESHAPE -> MUL_MAT(Hadamard) whose
+ // uses are all MMQ mat-muls: one launch computes silu(gate)*up, rotates and quantizes. Returns nodes consumed (4) or 0.
+ static int ggml_cuda_try_glu_fwht_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx) {
+@@ -3723,7 +3734,8 @@
+     static const int mmq_env = ggml_cuda_env_tristate("GGML_CUDA_FWHT_MMQ");
+     static const int glu_env = ggml_cuda_env_tristate("GGML_CUDA_FWHT_MMQ_GLU");
+     const int  cc  = ggml_cuda_info().devices[ctx.device].cc;
+-    const bool def = ggml_cuda_prefill_opt(cc);
++    const bool sm75 = sm75_fwht_mmq_default(cc) && (mmq_env < 0 || glu_env < 0);
++    const bool def = ggml_cuda_prefill_opt(cc) || sm75;
+     const bool on  = (mmq_env >= 0 ? mmq_env == 1 : def) && (glu_env >= 0 ? glu_env == 1 : def);
+     if (!on || !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_GLU, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { node_idx + 3 })) {
+         return 0;
+@@ -3753,7 +3765,7 @@
+     const int n = (int) mm->src[0]->ne[0];
+     ggml_cuda_fwht_q8_uses u;
+     if (signs->ne[0] % n != 0 || !ggml_cuda_fwht_mmq_find_uses(cgraph, node_idx + 3, cc, u) || u.K % n != 0 ||
+-            signs->ne[0] != u.K) {
++            (sm75 && u.wtype != GGML_TYPE_PTQ1_0) || signs->ne[0] != u.K) {
+         return 0;
+     }
+     auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+@@ -3877,9 +3889,10 @@
+     ggml_cuda_fwht_q8_uses u;
+     if (!ggml_cuda_fwht_q8_find_uses(cgraph, i_mm, cc, pq2_enabled, u)) {
+         static const int fwht_mmq_env = ggml_cuda_env_tristate("GGML_CUDA_FWHT_MMQ");
+-        const bool fwht_mmq = fwht_mmq_env >= 0 ? fwht_mmq_env == 1 : ggml_cuda_prefill_opt(cc);
++        const bool sm75 = fwht_mmq_env < 0 && sm75_fwht_mmq_default(cc);
++        const bool fwht_mmq = fwht_mmq_env >= 0 ? fwht_mmq_env == 1 : ggml_cuda_prefill_opt(cc) || sm75;
+         if (!fwht_mmq || !ggml_cuda_fwht_mmq_find_uses(cgraph, i_mm, cc, u) || u.K % n != 0 ||
+-                (signs && signs->ne[0] != u.K)) {
++                (sm75 && u.wtype != GGML_TYPE_PTQ1_0) || (signs && signs->ne[0] != u.K)) {
+             return 0;
+         }
+         // rows in the rotation's own F32 output (4 bytes per value vs 1.125: room for the MMQ tile reads past the
+@@ -3962,8 +3975,13 @@
+         return 0; // the quantized rows must fit in the F32 output allocation
+     }
+
+-    fwht_quantize_row_q8_1_cuda(x->data, x->type, signs ? (const float *) signs->data : nullptr, n,
+-                                out, layout, K, ne0_padded, ncols, ctx.stream());
++    const bool sm75 = cc == GGML_CUDA_CC_TURING && layout == GGML_CUDA_Q8_1_PT && wtype == GGML_TYPE_PTQ1_0 &&
++                      n == 512 && ncols == 1 && ne0_padded == K &&
++                      ggml_cuda_try_fwht_ptq1_sm75(ctx, x, signs, out, nullptr, nullptr, nullptr, nullptr);
++    if (!sm75) {
++        fwht_quantize_row_q8_1_cuda(x->data, x->type, signs ? (const float *) signs->data : nullptr, n,
++                                    out, layout, K, ne0_padded, ncols, ctx.stream());
++    }
+
+     ggml_cuda_fwht_q8 e;
+     e.layout = layout;
+@@ -4050,7 +4068,14 @@
+     const int64_t d_conv = s0->ne[0] + 1;
+     const int64_t C      = cc->ne[1];
+     const int64_t n_t    = cc->ne[0] - (d_conv - 1);
+-    if (d_conv < 3 || d_conv > 5 || C > INT_MAX / 8 || n_t < 1 || n_t > GGML_CUDA_GDN_CONV_MAX_TOKENS) {
++    // Long prefill has its own tiled kernel. It must also pass the ordinary
++    // cache ownership, use-count, overlap and stream checks below.
++    const bool tiled = n_t > GGML_CUDA_GDN_CONV_MAX_TOKENS;
++    static const bool sm75 = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_SM75") != 0;
++    if (d_conv < 3 || d_conv > 5 || C > INT_MAX / 8 || n_t < 1 ||
++            (tiled && (!sm75 || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_TURING ||
++                       ggml_cuda_batch_invariant() || d_conv != 4 || C != 8192 ||
++                       n_t < 32 || n_t > 1024))) {
+         return false;
+     }
+     if (s0->ne[1] != C || !gr || gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 ||
+@@ -4176,7 +4201,12 @@
+     float eps;
+     memcpy(&eps, l2->op_params, sizeof(float));
+     if (row_len % WARP_SIZE != 0 || row_len >= 1024 || C % row_len != 0 || n_l2 > C || eps < 0.0f ||
+-            ((d_conv - 1 + 2*n_t)*row_len + n_t)*sizeof(float) > 48*1024) {
++            (!tiled && ((d_conv - 1 + 2*n_t)*row_len + n_t)*sizeof(float) > 48*1024)) {
++        return false;
++    }
++    if (tiled && (row_len != 128 || n_l2 != 4096 || x_stride != 1 || x_tok_stride != C ||
++                  w->nb[1] != 4*sizeof(float) || !ggml_cuda_is_aligned(w, 16) || conv->ne[3] != 1 ||
++                  n_cpy != 1 || p.args.snap_pos[0] != n_t || cache->nb[1] < gr->ne[0]*sizeof(float))) {
+         return false;
+     }
+
+@@ -6011,6 +6041,12 @@
+         }
+     }
+
++    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_CONT) {
++        if (const int skip = try_ptq1_sm75_attention(*cuda_ctx, cgraph, i)) {
++            return skip;
++        }
++    }
++
+     // RMS_NORM -> MUL(weight) ... MUL(Hadamard signs) -> RESHAPE -> MUL_MAT(Hadamard hint), with unrelated nodes in
+     // between: the attention input at the start of every Bonsai 2 layer, where the recurrent conv-state reads sit
+     // between the norm and the transform, and the normalized row also feeds ssm_alpha/ssm_beta. The norm, the
+@@ -6026,11 +6062,13 @@
+         const ggml_tensor * x = node->src[0];
+         const int64_t ncols = node->ne[0];
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++        const bool sm75 = ncols == 2560 && ggml_nrows(node) == 1 && ptq1_sm75_fusion_enabled(cc) &&
++                          !(node->flags & GGML_TENSOR_FLAG_OUTPUT);
+         if (!rf_disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && mul_w->op == GGML_OP_MUL &&
+                 (mul_w->src[0] == node || mul_w->src[1] == node) && x && x->type == GGML_TYPE_F32 &&
+                 node->type == GGML_TYPE_F32 && mul_w->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+                 ggml_is_contiguous(node) && ggml_is_contiguous(mul_w) && ggml_are_same_shape(x, node) &&
+-                ggml_are_same_shape(node, mul_w) && ggml_cuda_add_rms_norm_fwht_supported((int) ncols, 512) &&
++                ggml_are_same_shape(node, mul_w) && (sm75 || ggml_cuda_add_rms_norm_fwht_supported((int) ncols, 512)) &&
+                 ggml_node_get_use_count(cgraph, i) == 1) {
+             const ggml_tensor * weight = mul_w->src[0] == node ? mul_w->src[1] : mul_w->src[0];
+             // the sign MUL of this normalized row, a few nodes later
+@@ -6055,10 +6093,15 @@
+                 weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight) && weight->ne[0] == ncols && ggml_nrows(weight) == 1 &&
+                 signs->type == GGML_TYPE_F32 && ggml_is_contiguous(signs) && signs->ne[0] == ncols && ggml_nrows(signs) == 1 &&
+                 mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && mm->ne[0] == mm->src[0]->ne[0] &&
+-                ggml_cuda_add_rms_norm_fwht_supported((int) ncols, (int) mm->src[0]->ne[0]) &&
++                (sm75 ? mm->ne[0] == 512 : ggml_cuda_add_rms_norm_fwht_supported((int) ncols, (int) mm->src[0]->ne[0])) &&
+                 ggml_nelements(mm) == ggml_nelements(node) && !(mm->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                 ggml_node_get_use_count(cgraph, j) == 1 && ggml_node_get_use_count(cgraph, j + 1) == 1 &&
+-                !ggml_cuda_hadamard_feeds_ptq1(cgraph, j + 2);
++                (sm75 || !ggml_cuda_hadamard_feeds_ptq1(cgraph, j + 2));
++
++            const bool sm75_done = ok && sm75 && !(mul_s->flags & GGML_TENSOR_FLAG_OUTPUT) &&
++                    !(reshape->flags & GGML_TENSOR_FLAG_OUTPUT) &&
++                    try_ptq1_sm75_transform(*cuda_ctx, cgraph, j + 2, x, signs, node, weight, mul_w, nullptr);
++            ok = ok && !sm75; // the generic fused kernel cannot handle width 2560
+             auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                 if (!a || !b || !a->data || !b->data) {
+                     return false;
+@@ -6093,6 +6136,8 @@
+                 } else {
+                     ggml_cuda_op_add_rms_norm_fwht_fused(*cuda_ctx, nullptr, node, weight, signs, mul_w, mm);
+                 }
++            }
++            if (ok || sm75_done) {
+                 auto & pre = cuda_ctx->fwht_q8().precomputed;
+                 pre.insert(mul_s);
+                 pre.insert(reshape);
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,6 +1,9 @@
+ #include "mmvq.cuh"
+ #include "l2-hint.cuh"
+ #include "mmvq-ptq1_0.cuh"
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "mmvq-ptq1-sm75.cuh"
++#endif
+ #include "mmvq-pq2_0.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+@@ -1560,9 +1563,12 @@
+         }
+     }
+     if constexpr (type == GGML_TYPE_PTQ1_0) {
+-        // plain 2D PTQ1_0 mat-vec with 2-8 columns: dedicated kernel with full lane utilization,
+-        // see mmvq-ptq1_0.cuh. One column takes the SoA path: the K-block-stationary kernel where it
+-        // applies, otherwise the generic kernel below.
++#if !defined(GGML_USE_MUSA)
++        if (!ids && y_layout == GGML_CUDA_Q8_1_PT && ncols_dst == 1 && nchannels_dst == 1 && nsamples_dst == 1 &&
++                try_ptq1_sm75(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream)) {
++            return;
++        }
++#endif
+         if (!ids && !y_soa && mul_mat_vec_ptq1_0_pt_switch(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst,
+                                                  stride_row_x, stride_col_y, stride_col_dst,
+                                                  nchannels_dst, nsamples_dst, stream)) {
+--- a/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
++++ b/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
+@@ -98,7 +98,7 @@
+ // sumi_k is accumulated from the raw digits {0,1,2} and corrected by the exact
+ // integer activation sum stored in the layout: sum((q-1)*a) = sum(q*a) - sum(a),
+ // exact in int32, so the result is bit-identical to the biased-weight form.
+-template <int ncols, int nrows>
++template <int ncols, int nrows, bool packed_tail = false>
+ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
+         const block_ptq1_0 * const (&bq)[nrows],
+         const char * const (&ycol)[ncols],
+@@ -217,7 +217,10 @@
+     // the upper half of plane 7 that u2 still holds
+ #pragma unroll
+     for (int i = 0; i < nrows; ++i) {
+-        uint32_t v = (uint32_t) bq[i]->qh[0] | ((uint32_t) bq[i]->qh[1] << 16);
++        // In the aligned SM75 path, fetch the last two code bytes and
++        // the fp16 scale with one 32-bit load.
++        uint32_t v = packed_tail ? __byte_perm(get_int_b4(bq[i], 6), 0, 0x4140) :
++                                   (uint32_t) bq[i]->qh[0] | ((uint32_t) bq[i]->qh[1] << 16);
+ #pragma unroll
+         for (int t = 0; t < 4; t += 2) {
+             const uint32_t w0 = v * 3;
+@@ -237,7 +240,9 @@
+     for (int j = 0; j < ncols; ++j) {
+ #pragma unroll
+         for (int i = 0; i < nrows; ++i) {
+-            result[j][i] = __fmul_rn((float) bq[i]->d, acc[j][i]);
++            const float d = packed_tail ? __half2float(__ushort_as_half((uint32_t) get_int_b4(bq[i], 6) >> 16)) :
++                                          (float) bq[i]->d;
++            result[j][i] = __fmul_rn(d, acc[j][i]);
+         }
+     }
+ }
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -20,6 +20,58 @@
+
+ static __device__ __forceinline__ float rms_norm_row_scale(const float sum, const int ncols, const float eps) {
+     return rsqrtf(__fadd_rn(__fdiv_rn(sum, (float) ncols), eps));
++}
++
++#include "fwht-ptq1-sm75.cuh"
++
++bool ggml_cuda_try_fwht_ptq1_sm75(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++                                  const ggml_tensor * signs, void * out, const ggml_tensor * rms,
++                                  const ggml_tensor * weight, ggml_tensor * normed, const ggml_tensor * gate) {
++    static const bool enabled = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_SM75") != 0;
++    const int64_t n = ggml_nelements(x);
++    if (!enabled || ggml_cuda_batch_invariant() || x->type != GGML_TYPE_F32 || !signs ||
++            (!gate && n != 2560 && n != 4096 && n != 9216) ||
++            !ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(signs, 16) || ((uintptr_t) out & 3)) {
++        return false;
++    }
++    const float scale = 1.0f / sqrtf(512.0f);
++    const float4 * src = (const float4 *) x->data;
++    const float4 * sg = (const float4 *) signs->data;
++    float eps = 0.0f;
++    if (rms) {
++        if (!rms_norm_vector_enabled() || !ggml_cuda_is_aligned(weight, 16) ||
++                (normed && !ggml_cuda_is_aligned(normed, 16))) {
++            return false;
++        }
++        memcpy(&eps, rms->op_params, sizeof(float));
++    }
++    if (gate) {
++        if (n % 4096 || n > 4096*1024 || !ggml_cuda_is_aligned(gate, 16)) {
++            return false;
++        }
++        const float4 * g = (const float4 *) gate->data;
++        const float4 * w = weight ? (const float4 *) weight->data : nullptr;
++        const dim3 grid(8, (unsigned) (n/4096));
++        if (n == 4096) {
++            if (rms) {
++                attn_fwht_ptq1_sm75<true, false><<<grid, 128, 0, ctx.stream()>>>(src, g, w, sg, (char *) out, eps, scale);
++            } else {
++                attn_fwht_ptq1_sm75<false, false><<<grid, 128, 0, ctx.stream()>>>(src, g, w, sg, (char *) out, eps, scale);
++            }
++        } else if (rms) {
++            attn_fwht_ptq1_sm75<true, true><<<grid, 128, 0, ctx.stream()>>>(src, g, w, sg, (char *) out, eps, scale);
++        } else {
++            attn_fwht_ptq1_sm75<false, true><<<grid, 128, 0, ctx.stream()>>>(src, g, w, sg, (char *) out, eps, scale);
++        }
++    } else if (rms) {
++        GGML_ASSERT(n == 2560 && normed);
++        fwht_ptq1_sm75<true><<<1, 640, 0, ctx.stream()>>>(src, sg, (const float4 *) weight->data,
++                (float4 *) normed->data, (char *) out, (int) n, eps, scale);
++    } else {
++        fwht_ptq1_sm75<false><<<n/512, 128, 0, ctx.stream()>>>(src, sg, nullptr, nullptr, (char *) out,
++                (int) n, 0.0f, scale);
++    }
++    return true;
+ }
+
+ template <int block_size, bool do_multiply = false, bool do_add = false>
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -11,6 +11,10 @@
+
+ void ggml_cuda_op_add_rms_norm_fused(
+         ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm, ggml_tensor * mul);
++
++bool ggml_cuda_try_fwht_ptq1_sm75(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++                                  const ggml_tensor * signs, void * out, const ggml_tensor * rms,
++                                  const ggml_tensor * weight, ggml_tensor * normed, const ggml_tensor * gate);
+
+ bool ggml_cuda_add_rms_norm_fwht_supported(int ncols, int blk);
+
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -2,6 +2,9 @@
+ #include "mmq.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "mmq-ptq1-sm75.cuh"
++#endif
+
+ #include <cstdint>
+ #include <cstdlib>
+@@ -22,6 +25,11 @@
+             break;
+ #if !defined(GGML_USE_HIP)
+         case GGML_TYPE_PTQ1_0:
++#if !defined(GGML_USE_MUSA)
++            if (try_mmq_ptq1_sm75(ctx, args, stream)) {
++                break;
++            }
++#endif
+             mul_mat_q_case<GGML_TYPE_PTQ1_0, GGML_PREC_Q8>(ctx, args, stream);
+             break;
+ #endif
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -1,5 +1,8 @@
+ #include "gated_delta_net.cuh"
+ #include "gated_delta_net_l8.cuh"
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "gdn-sm75.cuh"
++#endif
+ #include "gated_delta_net_l8p.cuh"
+ #include "gated-delta-net-mma.cuh"
+ #include "ggml-cuda/common.cuh"
+@@ -326,6 +329,17 @@
+         }
+         case 128: {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if constexpr (!KDA && !keep_rs_t && RAW && !G_PRECOMPUTED) {
++                static const bool sm75 = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_SM75") != 0 &&
++                                         ggml_cuda_env_tristate("GGML_CUDA_GDN_L8P") != 0;
++                if (allow_l8p && sm75 && cc == GGML_CUDA_CC_TURING && !ggml_cuda_batch_invariant() &&
++                        n_tokens >= 32 && n_tokens <= INT32_MAX/8192 && n_seqs == 1 && H == 32 && neqk1 == 16 &&
++                        sq1 == 128 && sq2 == 4096 && sv1 == 128 && sv2 == 8192 && sb1 == 1 && sb2 == 32) {
++                    gdn_sm75<<<dim3(16, 32), 32, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, rb_d, ra_d,
++                            s_d, dst_d, state_d, (int) n_tokens, s_ids, s_row_stride, scale);
++                    break;
++                }
++            }
+             // Opt in until end-to-end measurements establish defaults for each device family.
+             static const bool l8_enabled =
+                 getenv("GGML_CUDA_GDN_L8") != nullptr && atoi(getenv("GGML_CUDA_GDN_L8")) != 0;
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -302,9 +302,15 @@
+     }
+ }
+
++#include "ssm-conv-sm75.cuh"
++
+ void ggml_cuda_ssm_conv_gdn_fused(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_gdn_fused_args & a) {
+     GGML_ASSERT(a.row_len % WARP_SIZE == 0 && a.row_len < 1024 && a.n_channels % a.row_len == 0 && a.n_l2 % a.row_len == 0);
+-    GGML_ASSERT(a.n_t >= 1 && a.n_t <= GGML_CUDA_GDN_CONV_MAX_TOKENS);
++    if (a.n_t > GGML_CUDA_GDN_CONV_MAX_TOKENS) {
++        launch_gdn_conv_sm75(ctx, a);
++        return;
++    }
++    GGML_ASSERT(a.n_t >= 1);
+     GGML_ASSERT(a.n_snap >= 1 && a.n_snap <= GGML_CUDA_GDN_CONV_MAX_SNAP);
+     const dim3 blocks(a.n_channels / a.row_len, 1, 1);
+     const dim3 threads(a.row_len, 1, 1);
