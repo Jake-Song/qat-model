@@ -36,6 +36,10 @@ class Weights:
                 if n.startswith(prefix) and not any(s in n for s in skip)}
 
 
+def project(weight, x):
+    return F.linear(x, weight)
+
+
 def rms(x, weight, eps=1e-6):
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight
 
@@ -50,16 +54,16 @@ def rope(x, base=1e7, dims=64):
     return torch.cat([a * cos - b * sin, a * sin + b * cos, rest], -1)
 
 
-def attention(w, x):
+def attention(w, x, linear=project):
     B, T, _ = x.shape
-    q, gate = F.linear(x, w["attn_q"]).view(B, T, 16, 2, 256).unbind(3)
-    k = F.linear(x, w["attn_k"]).view(B, T, 4, 256)
-    v = F.linear(x, w["attn_v"]).view(B, T, 4, 256).transpose(1, 2)
+    q, gate = linear(w["attn_q"], x).view(B, T, 16, 2, 256).unbind(3)
+    k = linear(w["attn_k"], x).view(B, T, 4, 256)
+    v = linear(w["attn_v"], x).view(B, T, 4, 256).transpose(1, 2)
     q = rope(rms(q, w["attn_q_norm"]).transpose(1, 2))
     k = rope(rms(k, w["attn_k_norm"]).transpose(1, 2))
     k, v = (t.repeat_interleave(4, 1) for t in (k, v))
     y = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2)
-    return F.linear((y * gate.sigmoid()).reshape(B, T, -1), w["attn_output"])
+    return linear(w["attn_output"], (y * gate.sigmoid()).reshape(B, T, -1))
 
 
 def delta_scan(q, k, v, log_decay, beta):
@@ -76,9 +80,9 @@ def delta_scan(q, k, v, log_decay, beta):
     return (q @ k.mT * ratio).tril_() @ u
 
 
-def delta_net(w, x):
+def delta_net(w, x, linear=project):
     B, T, _ = x.shape
-    qkv = F.linear(x, w["attn_qkv"]).transpose(1, 2)
+    qkv = linear(w["attn_qkv"], x).transpose(1, 2)
     kernel = w["ssm_conv1d"]
     qkv = F.silu(F.conv1d(F.pad(qkv, (3, 0)), kernel[:, None], groups=len(kernel))).transpose(1, 2)
     q, k, v = qkv.split([2048, 2048, 4096], -1)
@@ -89,20 +93,21 @@ def delta_net(w, x):
     q, k, v = (t.transpose(1, 2).reshape(B * 32, T, 128) for t in (q, k, v))
     log_decay, beta = (t.transpose(1, 2).reshape(B * 32, T) for t in (log_decay, beta))
     y = delta_scan(q, k, v, log_decay, beta).view(B, 32, T, 128).transpose(1, 2) / math.sqrt(128)
-    z = F.linear(x, w["attn_gate"]).view(B, T, 32, 128)
-    return F.linear((rms(y, w["ssm_norm"]) * F.silu(z)).reshape(B, T, -1), w["ssm_out"])
+    z = linear(w["attn_gate"], x).view(B, T, 32, 128)
+    return linear(w["ssm_out"], (rms(y, w["ssm_norm"]) * F.silu(z)).reshape(B, T, -1))
 
 
-def mixer(w, x):
+def mixer(w, x, linear=project):
     """Attention or delta-net half of a block, residual included."""
     y = rms(x, w["attn_norm"])
-    return x + (attention(w, y) if "attn_q" in w else delta_net(w, y))
+    return x + (attention if "attn_q" in w else delta_net)(w, y, linear)
 
 
-def ffn(x, norm, gate, up, down):
+def ffn(x, norm, gate, up, down, linear=project):
     y = rms(x, norm)
-    return x + F.linear(F.silu(F.linear(y, gate)) * F.linear(y, up), down)
+    return x + linear(down, F.silu(linear(gate, y)) * linear(up, y))
 
 
-def block(w, x):
-    return ffn(mixer(w, x), w["post_attention_norm"], w["ffn_gate"], w["ffn_up"], w["ffn_down"])
+def block(w, x, linear=project):
+    """linear(weight, input) lets a quantized model pass its own weight handles."""
+    return ffn(mixer(w, x, linear), w["post_attention_norm"], w["ffn_gate"], w["ffn_up"], w["ffn_down"], linear)
